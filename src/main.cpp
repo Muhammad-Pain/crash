@@ -6,6 +6,7 @@
 #include "world.h"
 #include "kart.h"
 #include "particles.h"
+#include "input.h"
 #include <algorithm>
 #include <string>
 
@@ -26,6 +27,8 @@ struct Game {
     float camYaw = 0;
     std::vector<int> finishOrder;
     bool autopilot = false;
+    bool paused = false;
+    bool forcePadHints = false;  // для скриншотов: подсказки как для геймпада
     // камера для особых кадров (скриншоты)
     bool camOverride = false;
     bool heroNames = false;   // кадр «гонщики»: только имена над героями
@@ -36,6 +39,7 @@ struct Game {
     void SetupRace() {
         karts.clear();
         finishOrder.clear();
+        paused = false;
         Track& T = world.track;
         int others[3], o = 0;
         for (int c = 0; c < SPECIES_COUNT; c++) if (c != playerChar) others[o++] = c;
@@ -99,9 +103,12 @@ struct Game {
         float dn = (IsKeyDown(KEY_S) || IsKeyDown(KEY_DOWN)) ? 1.0f : 0.0f;
         float rt = (IsKeyDown(KEY_D) || IsKeyDown(KEY_RIGHT)) ? 1.0f : 0.0f;
         float lf = (IsKeyDown(KEY_A) || IsKeyDown(KEY_LEFT)) ? 1.0f : 0.0f;
-        in.throttle = up - dn;
-        in.steer = rt - lf;
-        in.drift = IsKeyDown(KEY_SPACE) || IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+        // клавиатура и геймпад работают одновременно
+        float gas = fmaxf(up, gPad.Gas()), brk = fmaxf(dn, gPad.Brake());
+        in.throttle = Clamp(gas - brk, -1, 1);
+        float keySteer = rt - lf;
+        in.steer = keySteer != 0 ? keySteer : gPad.Steer();
+        in.drift = IsKeyDown(KEY_SPACE) || IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT) || gPad.Drift();
         return in;
     }
 
@@ -197,6 +204,125 @@ struct Game {
         DrawRectangleRoundedLinesEx({ x, y, w, h }, 0.25f, 8, 2, Color{ 255, 255, 255, 40 });
     }
 
+    // ---------- значки кнопок геймпада ----------
+    bool PadHints() const { return forcePadHints || gPad.last == DEVICE_GAMEPAD; }
+
+    // рисует значок кнопки (если draw) и возвращает его ширину; y — верх строки текста
+    float PadIcon(const std::string& tok, float x, float y, float size, bool draw) {
+        bool ps = gPad.style == PAD_STYLE_PS;
+        float r = size * 0.56f;
+        Vector2 c = { x + r, y + size * 0.55f };
+        Color dark = { 24, 28, 44, 235 }, rim = { 255, 255, 255, 200 };
+        int face = tok == "A" ? 0 : tok == "B" ? 1 : tok == "X" ? 2 : tok == "Y" ? 3 : -1;
+        if (face >= 0) {
+            if (!draw) return r * 2;
+            DrawCircleV(c, r, dark);
+            if (ps) {
+                Color pc[] = { { 120, 170, 255, 255 }, { 255, 95, 95, 255 }, { 255, 140, 210, 255 }, { 90, 220, 160, 255 } };
+                float q = r * 0.48f, th = fmaxf(2.0f, size * 0.09f);
+                DrawRing(c, r - th, r, 0, 360, 32, Color{ pc[face].r, pc[face].g, pc[face].b, 120 });
+                if (face == 0) { DrawLineEx({ c.x - q, c.y - q }, { c.x + q, c.y + q }, th, pc[0]); DrawLineEx({ c.x - q, c.y + q }, { c.x + q, c.y - q }, th, pc[0]); }
+                if (face == 1) DrawRing(c, q - th * 0.5f, q + th * 0.5f, 0, 360, 32, pc[1]);
+                if (face == 2) DrawRectangleLinesEx({ c.x - q * 0.9f, c.y - q * 0.9f, q * 1.8f, q * 1.8f }, th, pc[2]);
+                if (face == 3) {
+                    Vector2 a = { c.x, c.y - q }, b = { c.x - q, c.y + q * 0.75f }, d = { c.x + q, c.y + q * 0.75f };
+                    DrawLineEx(a, b, th, pc[3]); DrawLineEx(b, d, th, pc[3]); DrawLineEx(d, a, th, pc[3]);
+                }
+            } else {
+                Color xc[] = { { 110, 220, 90, 255 }, { 255, 90, 80, 255 }, { 80, 160, 255, 255 }, { 255, 210, 60, 255 } };
+                DrawRing(c, r - fmaxf(2.0f, size * 0.08f), r, 0, 360, 32, xc[face]);
+                Vector2 m = MeasureTextEx(font, tok.c_str(), size * 0.78f, 1);
+                DrawTextEx(font, tok.c_str(), { c.x - m.x / 2, c.y - m.y / 2 }, size * 0.78f, 1, xc[face]);
+            }
+            return r * 2;
+        }
+        if (tok == "LS" || tok == "DPAD") {
+            if (!draw) return r * 2;
+            DrawCircleV(c, r, dark);
+            if (tok == "LS") {
+                DrawRing(c, r * 0.72f, r * 0.86f, 0, 360, 32, rim);
+                DrawCircleV(c, r * 0.42f, rim);
+            } else {
+                float w = r * 0.42f, l = r * 0.80f;
+                DrawRectangleRec({ c.x - w / 2, c.y - l, w, l * 2 }, rim);
+                DrawRectangleRec({ c.x - l, c.y - w / 2, l * 2, w }, rim);
+            }
+            return r * 2;
+        }
+        // плечевые кнопки, курки, центральные кнопки — плашка с надписью
+        const char* lbl = tok.c_str();
+        if (tok == "LB") lbl = ps ? "L1" : "LB";
+        if (tok == "RB") lbl = ps ? "R1" : "RB";
+        if (tok == "LT") lbl = ps ? "L2" : "LT";
+        if (tok == "RT") lbl = ps ? "R2" : "RT";
+        if (tok == "START") lbl = ps ? "OPTIONS" : "START";
+        if (tok == "BACK") lbl = ps ? "SHARE" : "BACK";
+        float fs = size * 0.62f;
+        Vector2 m = MeasureTextEx(font, lbl, fs, 1);
+        float w = m.x + size * 0.6f, h = size * 1.05f;
+        if (draw) {
+            Rectangle rr = { x, y + size * 0.55f - h / 2, w, h };
+            DrawRectangleRounded(rr, 0.45f, 8, dark);
+            DrawRectangleRoundedLinesEx(rr, 0.45f, 8, fmaxf(1.5f, size * 0.07f), rim);
+            DrawTextEx(font, lbl, { x + (w - m.x) / 2, rr.y + (h - m.y) / 2 }, fs, 1, WHITE);
+        }
+        return w;
+    }
+
+    // строка с подсказкой: текст и значки в фигурных скобках, например "{A} или {RT}  газ"
+    float HintLine(const char* s, float x, float y, float size, Color col, int align = 0, bool shadow = false) {
+        struct Part { bool icon; std::string t; };
+        std::vector<Part> parts;
+        std::string cur;
+        for (const char* p = s; *p; p++) {
+            if (*p == '{') {
+                const char* e = strchr(p, '}');
+                if (!e) break;
+                if (!cur.empty()) { parts.push_back({ false, cur }); cur.clear(); }
+                parts.push_back({ true, std::string(p + 1, e) });
+                p = e;
+            } else cur += *p;
+        }
+        if (!cur.empty()) parts.push_back({ false, cur });
+        float gap = size * 0.12f, total = 0;
+        for (auto& pt : parts) total += (pt.icon ? PadIcon(pt.t, 0, 0, size, false) + gap * 2 : MeasureTextEx(font, pt.t.c_str(), size, 1).x);
+        if (align == 1) x -= total / 2;
+        if (align == 2) x -= total;
+        for (auto& pt : parts) {
+            if (pt.icon) { x += gap; x += PadIcon(pt.t, x, y, size, true) + gap; }
+            else { Text(pt.t.c_str(), x, y, size, col, 0, shadow); x += MeasureTextEx(font, pt.t.c_str(), size, 1).x; }
+        }
+        return total;
+    }
+
+    void DrawToast() {
+        if (gPad.toastTime <= 0 || gPad.toast.empty()) return;
+        float W = (float)R.w;
+        float a = Clamp(gPad.toastTime / 0.4f, 0, 1);
+        Vector2 m = MeasureTextEx(font, gPad.toast.c_str(), 26, 1);
+        float w = m.x + 48, x = W / 2 - w / 2, y = 200;
+        DrawRectangleRounded({ x, y, w, 48 }, 0.5f, 8, Color{ 10, 14, 30, (unsigned char)(190 * a) });
+        Text(gPad.toast.c_str(), W / 2, y + 10, 26, Color{ 255, 255, 255, (unsigned char)(255 * a) }, 1, false);
+    }
+
+    void DrawPause() {
+        float W = (float)R.w, H = (float)R.h;
+        DrawRectangle(0, 0, (int)W, (int)H, Color{ 5, 8, 20, 150 });
+        float pw = 560, ph = 300, px = W / 2 - pw / 2, py = H / 2 - ph / 2;
+        Panel(px, py, pw, ph, 0.75f);
+        Text("ПАУЗА", W / 2, py + 22, 64, Color{ 255, 214, 60, 255 }, 1);
+        Color tc = { 225, 230, 245, 255 };
+        if (PadHints()) {
+            HintLine("{A} или {START}   продолжить", W / 2, py + 120, 28, tc, 1);
+            HintLine("{B}   выйти в меню", W / 2, py + 168, 28, tc, 1);
+            HintLine(R.high ? "{BACK}   графика: высокая" : "{BACK}   графика: простая", W / 2, py + 216, 28, tc, 1);
+        } else {
+            Text("P или ENTER   продолжить", W / 2, py + 120, 28, tc, 1, false);
+            Text("ESC   выйти в меню", W / 2, py + 168, 28, tc, 1, false);
+            Text(R.high ? "F1   графика: высокая" : "F1   графика: простая", W / 2, py + 216, 28, tc, 1, false);
+        }
+    }
+
     void DrawMinimap(float x, float y, float size) {
         Track& T = world.track;
         static float minx = 1e9, maxx = -1e9, minz = 1e9, maxz = -1e9;
@@ -254,14 +380,28 @@ struct Game {
                 DrawCircle((int)cx, (int)cy, i == playerChar ? 13.0f : 9.0f, i == playerChar ? WHITE : Color{ 255, 255, 255, 90 });
                 DrawCircle((int)cx, (int)cy, i == playerChar ? 10.0f : 7.0f, kCharacters[i].kart);
             }
-            float rx = W - 470, ry = H - 250;
-            Panel(rx, ry, 430, 210, 0.45f);
-            Text("←  →   выбор гонщика", rx + 22, ry + 18, 24, WHITE, 0, false);
-            Text("W / ↑   газ,   S / ↓   тормоз", rx + 22, ry + 54, 22, Color{ 220, 225, 240, 255 }, 0, false);
-            Text("A D / ← →   руль", rx + 22, ry + 86, 22, Color{ 220, 225, 240, 255 }, 0, false);
-            Text("ПРОБЕЛ   дрифт (держать)", rx + 22, ry + 118, 22, Color{ 220, 225, 240, 255 }, 0, false);
-            Text(R.high ? "F1   графика: высокая" : "F1   графика: простая", rx + 22, ry + 150, 22, Color{ 160, 230, 255, 255 }, 0, false);
-            Text("ENTER — СТАРТ", W / 2, H - 70, 40, Color{ 255, 255, 255, (unsigned char)(150 + 105 * pulse) }, 1);
+            Color tc = { 220, 225, 240, 255 };
+            if (PadHints()) {
+                float rx = W - 500, ry = H - 290;
+                Panel(rx, ry, 470, 250, 0.45f);
+                HintLine("{LS} / {DPAD}   выбор гонщика", rx + 22, ry + 16, 24, WHITE);
+                HintLine("{RT} или {A}   газ", rx + 22, ry + 54, 22, tc);
+                HintLine("{LT} или {X}   тормоз, назад", rx + 22, ry + 88, 22, tc);
+                HintLine("{LS}   руль", rx + 22, ry + 122, 22, tc);
+                HintLine("{RB} или {LB}   дрифт (держать)", rx + 22, ry + 156, 22, tc);
+                HintLine(R.high ? "{BACK}   графика: высокая" : "{BACK}   графика: простая", rx + 22, ry + 190, 22, Color{ 160, 230, 255, 255 });
+                HintLine("{A} — СТАРТ", W / 2, H - 70, 40, Color{ 255, 255, 255, (unsigned char)(150 + 105 * pulse) }, 1);
+            } else {
+                float rx = W - 470, ry = H - 250;
+                Panel(rx, ry, 430, 210, 0.45f);
+                Text("←  →   выбор гонщика", rx + 22, ry + 18, 24, WHITE, 0, false);
+                Text("W / ↑   газ,   S / ↓   тормоз", rx + 22, ry + 54, 22, tc, 0, false);
+                Text("A D / ← →   руль", rx + 22, ry + 86, 22, tc, 0, false);
+                Text("ПРОБЕЛ   дрифт (держать)", rx + 22, ry + 118, 22, tc, 0, false);
+                Text(R.high ? "F1   графика: высокая" : "F1   графика: простая", rx + 22, ry + 150, 22, Color{ 160, 230, 255, 255 }, 0, false);
+                Text("ENTER — СТАРТ", W / 2, H - 70, 40, Color{ 255, 255, 255, (unsigned char)(150 + 105 * pulse) }, 1);
+            }
+            DrawToast();
             return;
         }
         // круг и время
@@ -314,6 +454,8 @@ struct Game {
         } else if (state == RACE && p.lap == laps && p.progress - (laps - 1) * world.track.length < 40) {
             Text("ПОСЛЕДНИЙ КРУГ!", W / 2, 150, 48, Color{ 255, 120, 80, 255 }, 1);
         }
+        DrawToast();
+        if (paused) { DrawPause(); return; }
         if (state == FINISHED) {
             if (stateTime < 2.5f) { Text("ФИНИШ!", W / 2, H / 2 - 120, 120, Color{ 255, 220, 60, 255 }, 1); return; }
             float pw = 520, ph = 330, px = W / 2 - pw / 2, py = H / 2 - ph / 2;
@@ -331,7 +473,8 @@ struct Game {
                 Text(kCharacters[k.ch].name, px + 124, yy, 32, c);
                 Text(k.finished ? FmtTime(k.finishTime).c_str() : "—", px + pw - 40, yy, 32, c, 2);
             }
-            Text("ENTER — ещё раз     ESC — меню", W / 2, py + ph - 46, 24, Color{ 200, 210, 235, 255 }, 1, false);
+            if (PadHints()) HintLine("{A} — ещё раз     {B} — меню", W / 2, py + ph - 48, 24, Color{ 200, 210, 235, 255 }, 1);
+            else Text("ENTER — ещё раз     ESC — меню", W / 2, py + ph - 46, 24, Color{ 200, 210, 235, 255 }, 1, false);
         }
     }
 
@@ -427,6 +570,21 @@ static void RunShots(Game& g, const char* dir) {
             stage = 5;
         }
     }
+    // подсказки для геймпада: пауза и меню (Xbox и PlayStation)
+    g.forcePadHints = true;
+    g.paused = true;
+    g.SaveShot(dir, "10_pause_gamepad.png");
+    g.paused = false;
+    g.autopilot = false;
+    g.SetupRace();
+    g.state = MENU; g.stateTime = 0;
+    for (int i = 0; i < 150; i++) g.Step(dt);
+    gPad.style = PAD_STYLE_XBOX;
+    g.SaveShot(dir, "09_menu_gamepad_xbox.png");
+    gPad.style = PAD_STYLE_PS;
+    g.SaveShot(dir, "09_menu_gamepad_ps.png");
+    gPad.style = PAD_STYLE_XBOX;
+    g.forcePadHints = false;
 }
 
 int main(int argc, char** argv) {
@@ -454,8 +612,18 @@ int main(int argc, char** argv) {
     float acc = 0;
     const float dt = 1.0f / 120.0f;
     bool quit = false;
+    auto resetToTrack = [&] {
+        Kart& p = g.Player();
+        const TrackSample& S = g.world.track.At(p.hint);
+        p.pos = g.world.track.PointAt(p.hint, 0, 0.5f);
+        p.yaw = p.moveYaw = atan2f(S.fwd.x, S.fwd.z);
+        p.speed = 0;
+    };
+    auto startRace = [&] { g.SetupRace(); g.state = COUNTDOWN; g.stateTime = 0; g.raceTime = 0; };
+    auto toMenu = [&] { g.SetupRace(); g.state = MENU; g.stateTime = 0; };
     while (!WindowShouldClose() && !quit) {
-        if (IsKeyPressed(KEY_F1)) g.R.SetQuality(!g.R.high);
+        gPad.Update(GetFrameTime());
+        if (IsKeyPressed(KEY_F1) || gPad.Pressed(PB_BACK)) g.R.SetQuality(!g.R.high);
         if (IsKeyPressed(KEY_F11)) ToggleBorderlessWindowed();
         if (IsKeyPressed(KEY_F12)) {
             Image img = LoadImageFromTexture(g.R.outRT.texture);
@@ -465,27 +633,29 @@ int main(int argc, char** argv) {
         }
         switch (g.state) {
         case MENU:
-            if (IsKeyPressed(KEY_RIGHT) || IsKeyPressed(KEY_D)) { g.playerChar = (g.playerChar + 1) % SPECIES_COUNT; g.SetupRace(); }
-            if (IsKeyPressed(KEY_LEFT) || IsKeyPressed(KEY_A)) { g.playerChar = (g.playerChar + SPECIES_COUNT - 1) % SPECIES_COUNT; g.SetupRace(); }
-            if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER)) { g.SetupRace(); g.state = COUNTDOWN; g.stateTime = 0; g.raceTime = 0; }
+            if (IsKeyPressed(KEY_RIGHT) || IsKeyPressed(KEY_D) || gPad.menuStep > 0) { g.playerChar = (g.playerChar + 1) % SPECIES_COUNT; g.SetupRace(); }
+            if (IsKeyPressed(KEY_LEFT) || IsKeyPressed(KEY_A) || gPad.menuStep < 0) { g.playerChar = (g.playerChar + SPECIES_COUNT - 1) % SPECIES_COUNT; g.SetupRace(); }
+            if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER) || gPad.Pressed(PB_A) || gPad.Pressed(PB_START)) startRace();
             if (IsKeyPressed(KEY_ESCAPE)) quit = true;
             break;
         case FINISHED:
-            if (IsKeyPressed(KEY_ENTER)) { g.SetupRace(); g.state = COUNTDOWN; g.stateTime = 0; g.raceTime = 0; }
-            if (IsKeyPressed(KEY_ESCAPE)) { g.SetupRace(); g.state = MENU; g.stateTime = 0; }
+            if (IsKeyPressed(KEY_ENTER) || gPad.Pressed(PB_A) || gPad.Pressed(PB_START)) startRace();
+            if (IsKeyPressed(KEY_ESCAPE) || gPad.Pressed(PB_B)) toMenu();
             break;
-        default:
-            if (IsKeyPressed(KEY_ESCAPE)) { g.SetupRace(); g.state = MENU; g.stateTime = 0; }
-            if (IsKeyPressed(KEY_R) && g.state == RACE) {
-                Kart& p = g.Player();
-                const TrackSample& S = g.world.track.At(p.hint);
-                p.pos = g.world.track.PointAt(p.hint, 0, 0.5f);
-                p.yaw = p.moveYaw = atan2f(S.fwd.x, S.fwd.z);
-                p.speed = 0;
+        default:  // обратный отсчёт и гонка
+            if (IsKeyPressed(KEY_ESCAPE)) { toMenu(); break; }
+            if (g.paused) {
+                if (IsKeyPressed(KEY_P) || IsKeyPressed(KEY_ENTER) || gPad.Pressed(PB_START) || gPad.Pressed(PB_A)) g.paused = false;
+                else if (gPad.Pressed(PB_B)) toMenu();
+                break;
             }
+            // пауза: кнопкой, клавишей P или сама, если отключился геймпад, на котором играли
+            if (IsKeyPressed(KEY_P) || gPad.Pressed(PB_START) || gPad.lostActive) { g.paused = true; break; }
+            if ((IsKeyPressed(KEY_R) || gPad.Pressed(PB_Y)) && g.state == RACE) resetToTrack();
             break;
         }
         acc += fminf(GetFrameTime(), 0.1f);
+        if (g.paused) acc = 0;
         while (acc >= dt) { g.Step(dt); acc -= dt; }
         g.RenderScene();
         g.R.Present();

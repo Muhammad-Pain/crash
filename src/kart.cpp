@@ -39,7 +39,7 @@ void KartUpdate(Kart& k, const KartInput& in, float dt, const Track& T, Particle
     if (in.throttle > 0.05f) {
         if (k.speed < maxS) k.speed = fminf(maxS, k.speed + accel * in.throttle * dt * (k.speed < 8 ? 1.4f : 1.0f));
     } else if (in.throttle < -0.05f) {
-        if (k.speed > 0.5f) k.speed -= 30.0f * dt;
+        if (k.speed > 0.5f) k.speed -= 30.0f * fminf(1.0f, -in.throttle * 1.25f) * dt;  // курок: тормоз по силе нажатия
         else k.speed = fmaxf(-9.0f, k.speed - 10.0f * dt);
     } else {
         float d = 6.0f * dt;
