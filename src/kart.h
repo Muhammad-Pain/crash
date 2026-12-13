@@ -5,7 +5,7 @@
 #include "render.h"
 #include "particles.h"
 
-enum Species { SKUNK = 0, FOX, RACCOON, FROG, SPECIES_COUNT };
+enum Species { SKUNK = 0, FOX, RACCOON, FROG, FOOTBALLER, SPECIES_COUNT };
 
 struct CharacterInfo {
     const char* name;

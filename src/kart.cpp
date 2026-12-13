@@ -5,6 +5,8 @@ const CharacterInfo kCharacters[SPECIES_COUNT] = {
     { "Искра",  "Лиса. Быстрее всех на прямых", FOX,     { 20, 180, 170, 255 }, { 255, 140, 30, 255 },  { 238, 120, 36, 255 }, { 252, 242, 230, 255 }, 0.95f, 0.65f, 0.70f },
     { "Бандит", "Енот. Резкий старт",           RACCOON, { 252, 196, 30, 255 }, { 40, 40, 48, 255 },    { 130, 130, 142, 255 },{ 214, 214, 220, 255 }, 0.75f, 0.95f, 0.75f },
     { "Квак",   "Лягушка. Цепкий в поворотах",  FROG,    { 228, 44, 56, 255 },  { 250, 250, 250, 255 }, { 96, 198, 72, 255 },  { 226, 242, 140, 255 }, 0.70f, 0.80f, 0.95f },
+    // футболист: fur — кожа, fur2 — волосы
+    { "Финт",   "Футболист. Хорош во всём",     FOOTBALLER, { 30, 96, 226, 255 }, { 255, 204, 40, 255 }, { 246, 204, 172, 255 }, { 236, 112, 34, 255 }, 0.82f, 0.82f, 0.82f },
 };
 
 void Prims::Init() {
@@ -283,12 +285,102 @@ struct PartSink {
     void Cone(Vector3 p, Vector3 s, Color c, Vector3 rot) { Add(P.cone, TRS(p, rot, s), c, 0.2f, 0.3f); }
 };
 
+
+// ---------- футболист «Финт»: мяч, кубок и сам гонщик ----------
+static const Color kGold = { 255, 198, 46, 255 };
+
+// футбольный мяч: белый шар с тёмными пятнами по вершинам икосаэдра
+static void DrawBall(PartSink& D, Vector3 c, float r, float spin) {
+    D.Sphere(c, { r, r, r }, { 248, 248, 250, 255 }, 0.5f);
+    const float g = 1.618f;
+    Vector3 v[12] = { { 0, 1, g }, { 0, 1, -g }, { 0, -1, g }, { 0, -1, -g }, { 1, g, 0 }, { 1, -g, 0 },
+                      { -1, g, 0 }, { -1, -g, 0 }, { g, 0, 1 }, { g, 0, -1 }, { -g, 0, 1 }, { -g, 0, -1 } };
+    Matrix rot = MatrixMultiply(MatrixRotateX(spin * 0.7f), MatrixRotateY(spin));
+    for (Vector3 d : v) {
+        Vector3 n = Vector3Transform(Vector3Normalize(d), rot);
+        D.Sphere(Vector3Add(c, Vector3Scale(n, r * 0.93f)), { r * 0.24f, r * 0.24f, r * 0.24f }, { 34, 38, 52, 255 }, 0.4f);
+    }
+}
+
+// золотой кубок (s — масштаб), низ подставки в точке p
+static void DrawCup(PartSink& D, Vector3 p, float s) {
+    auto P = [&](float x, float y, float z) { return Vector3{ p.x + x * s, p.y + y * s, p.z + z * s }; };
+    D.Cyl(P(0, 0.04f, 0), { 0.15f * s, 0.08f * s, 0.15f * s }, { 60, 64, 80, 255 }, { 0, 0, 0 }, 0.6f);  // подставка
+    D.Cyl(P(0, 0.12f, 0), { 0.10f * s, 0.08f * s, 0.10f * s }, kGold, { 0, 0, 0 }, 1.0f);
+    D.Cyl(P(0, 0.24f, 0), { 0.035f * s, 0.18f * s, 0.035f * s }, kGold, { 0, 0, 0 }, 1.0f);              // ножка
+    D.Sphere(P(0, 0.42f, 0), { 0.16f * s, 0.15f * s, 0.16f * s }, kGold, 1.0f);                           // чаша
+    D.Cyl(P(0, 0.52f, 0), { 0.165f * s, 0.06f * s, 0.165f * s }, kGold, { 0, 0, 0 }, 1.0f);
+    for (int q = -1; q <= 1; q += 2)                                                                     // ручки
+        D.Sphere(P(q * 0.19f, 0.44f, 0), { 0.05f * s, 0.09f * s, 0.03f * s }, kGold, 1.0f);
+}
+
+static void DrawFootballer(PartSink& D, const CharacterInfo& C, const Kart& k, float time) {
+    Color skin = C.fur, hair = C.fur2;
+    Color shirt = C.kart, white = { 250, 250, 252, 255 }, black = { 22, 22, 26, 255 };
+    Color skinDark = { 226, 170, 140, 255 };
+    // туловище: синяя футболка с белой полосой и придуманной эмблемой
+    D.Sphere({ 0, 0.45f, 0 }, { 0.42f, 0.5f, 0.36f }, shirt, 0.3f);
+    D.Sphere({ 0, 0.5f, 0 }, { 0.425f, 0.055f, 0.365f }, white, 0.3f);
+    D.Cyl({ 0, 0.86f, 0.02f }, { 0.22f, 0.06f, 0.2f }, white, { 0, 0, 0 }, 0.3f);           // воротник
+    D.Sphere({ 0.15f, 0.65f, 0.29f }, { 0.08f, 0.095f, 0.04f }, C.accent, 0.9f);             // эмблема-щит
+    D.Sphere({ 0.15f, 0.66f, 0.32f }, { 0.035f, 0.04f, 0.015f }, white, 0.6f);               // мяч на эмблеме
+    // голова
+    const float hy = 1.13f, hz = 0.04f;
+    D.Sphere({ 0, hy, hz }, { 0.42f, 0.4f, 0.4f }, skin, 0.25f);
+    for (int s = -1; s <= 1; s += 2) {
+        D.Sphere({ s * 0.41f, hy, 0.02f }, { 0.06f, 0.1f, 0.08f }, skin);                      // уши
+        D.Sphere({ s * 0.25f, 1.04f, 0.34f }, { 0.05f, 0.035f, 0.03f }, { 250, 176, 160, 255 }); // щёки
+    }
+    D.Sphere({ 0, 1.08f, 0.44f }, { 0.055f, 0.045f, 0.04f }, skinDark);                          // нос
+    {                                                                                            // улыбка дугой
+        auto pt = [](float t) { return Vector3{ t * 0.1f, 0.99f - (1 - t * t) * 0.035f, 0.418f - t * t * 0.022f }; };
+        for (int q = -4; q < 4; q++) D.Limb(pt(q / 4.0f), pt((q + 1) / 4.0f), 0.014f, { 120, 46, 46, 255 });
+    }
+    // глаза (моргание как у всех)
+    float blink = fmodf(time + C.species * 0.7f, 3.7f) < 0.12f ? 0.15f : 1.0f;
+    for (int s = -1; s <= 1; s += 2) {
+        D.Sphere({ s * 0.14f, 1.2f, 0.37f }, { 0.1f, 0.12f * blink, 0.06f }, white, 0.8f);
+        D.Sphere({ s * 0.135f, 1.2f, 0.41f }, { 0.06f, 0.07f * blink, 0.03f }, { 70, 150, 90, 255 }, 0.8f);
+        D.Sphere({ s * 0.13f, 1.2f, 0.43f }, { 0.035f, 0.04f * blink, 0.02f }, black, 0.9f);
+        D.Sphere({ s * 0.11f, 1.23f, 0.445f }, { 0.014f, 0.014f * blink, 0.01f }, white, 0.9f);
+        D.Box({ s * 0.14f, 1.35f, 0.36f }, { 0.13f, 0.03f, 0.04f }, hair, 0.2f, { 0, 0, s * 0.18f }); // брови
+    }
+    // рыжие лохматые волосы, хохолок треплет ветер
+    D.Sphere({ 0, 1.3f, -0.06f }, { 0.44f, 0.3f, 0.4f }, hair, 0.2f);
+    for (int q = -2; q <= 2; q++)
+        D.Sphere({ q * 0.1f, 1.43f - fabsf((float)q) * 0.02f, 0.27f - fabsf((float)q) * 0.03f }, { 0.11f, 0.08f, 0.09f }, hair, 0.2f);
+    for (int s = -1; s <= 1; s += 2)                                                             // виски
+        D.Sphere({ s * 0.35f, 1.27f, -0.04f }, { 0.12f, 0.16f, 0.22f }, hair, 0.2f);
+    float wind = Clamp(fabsf(k.speed) / 25.0f, 0, 1);
+    float flap = sinf(time * 16) * 0.1f * wind;
+    for (int q = 0; q < 5; q++) {                                                                // зачёс назад, его треплет ветер
+        float x = (q - 2) * 0.09f;
+        D.Sphere({ x, 1.55f - fabsf(x) * 0.4f, 0.1f - fabsf(x) * 0.3f }, { 0.08f, 0.07f, 0.2f }, hair, 0.2f, { -0.35f - 0.25f * wind + flap, 0, -x * 0.8f });
+    }
+    // руки: рукава футболки с белыми манжетами
+    float sv = k.steerVis * 0.08f;
+    for (int s = -1; s <= 1; s += 2) {
+        Vector3 sh = { s * 0.33f, 0.72f, 0.06f };
+        bool cheer = k.finished && s > 0;   // на финише поднимает кубок над головой
+        Vector3 hand = cheer ? Vector3{ 0.42f, 1.62f + sinf(time * 7) * 0.05f, 0.2f }
+                             : Vector3{ s * 0.17f + sv * (s > 0 ? 1 : -1) * 0.5f, 0.42f + s * sv, 0.62f };
+        Vector3 mid = Vector3Lerp(sh, hand, 0.35f);
+        D.Sphere(sh, { 0.13f, 0.13f, 0.13f }, shirt, 0.3f);
+        D.Limb(sh, mid, 0.1f, shirt);
+        D.Sphere(mid, { 0.1f, 0.1f, 0.1f }, white, 0.3f);
+        D.Limb(mid, hand, 0.072f, skin);
+        D.Sphere(hand, { 0.09f, 0.09f, 0.09f }, skin);
+        if (cheer) DrawCup(D, Vector3Add(hand, { 0, 0.04f, 0 }), 1.0f);
+    }
+}
+
 static void DrawDriver(PartSink& S, const CharacterInfo& C, const Kart& k, float time) {
     Color fur = C.fur, fur2 = C.fur2;
     Color black = { 22, 22, 26, 255 }, white = { 250, 250, 252, 255 };
     // сиденье водителя; наклон в повороте
     Matrix lean = MatrixMultiply(MatrixRotateZ(k.lean * 1.6f), MatrixTranslate(0, 0.55f + k.bodyBob, -0.32f));
     PartSink D{ S.P, S.out, MatrixMultiply(lean, S.base) };
+    if (C.species == FOOTBALLER) { DrawFootballer(D, C, k, time); return; }
     bool frog = C.species == FROG;
     float hy = frog ? 1.02f : 1.12f;
     D.Sphere({ 0, 0.45f, 0 }, { 0.42f, 0.5f, 0.36f }, fur);
@@ -404,7 +496,11 @@ void KartDraw(const Kart& k, const Prims& P, std::vector<DrawItem>& out, float t
     }
     S.Box({ 0, 0.47f, 0.95f }, { 0.9f, 0.26f, 0.7f }, kc, 0.75f, { -0.12f, 0, 0 });
     S.Box({ 0, 0.31f, 1.3f }, { 1.45f, 0.14f, 0.22f }, dark, 0.3f);
-    S.Sphere({ 0, 0.56f, 1.25f }, { 0.22f, 0.12f, 0.1f }, ac, 0.6f);
+    if (C.species == FOOTBALLER) {
+        // кубок на носу карта (на финише он у гонщика в руке), мяч на боковом понтоне
+        if (!k.finished) DrawCup(S, { 0, 0.5f, 1.2f }, 0.75f);
+        DrawBall(S, { -0.66f, 0.78f, -0.42f }, 0.2f, k.wheelSpin * 0.05f + time * 0.4f);
+    } else S.Sphere({ 0, 0.56f, 1.25f }, { 0.22f, 0.12f, 0.1f }, ac, 0.6f);
     // двигатель, выхлоп, спойлер
     S.Box({ 0, 0.62f, -0.88f }, { 0.78f, 0.45f, 0.5f }, { 90, 92, 104, 255 }, 0.8f);
     for (int s = -1; s <= 1; s += 2) {

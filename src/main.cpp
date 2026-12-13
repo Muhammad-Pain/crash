@@ -41,14 +41,14 @@ struct Game {
         finishOrder.clear();
         paused = false;
         Track& T = world.track;
-        int others[3], o = 0;
+        int others[SPECIES_COUNT], o = 0;
         for (int c = 0; c < SPECIES_COUNT; c++) if (c != playerChar) others[o++] = c;
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < SPECIES_COUNT; i++) {
             Kart k;
             k.ch = i == 0 ? playerChar : others[i - 1];
             k.player = i == 0;
             // игрок стартует последним — есть кого обгонять
-            int slot = i == 0 ? 3 : i - 1;
+            int slot = i == 0 ? SPECIES_COUNT - 1 : i - 1;
             int row = slot / 2, col = slot % 2;
             int si = (int)T.s.size() - 4 - row * 5;
             float lat = col ? 3.2f : -3.2f;
@@ -458,7 +458,7 @@ struct Game {
         if (paused) { DrawPause(); return; }
         if (state == FINISHED) {
             if (stateTime < 2.5f) { Text("ФИНИШ!", W / 2, H / 2 - 120, 120, Color{ 255, 220, 60, 255 }, 1); return; }
-            float pw = 520, ph = 330, px = W / 2 - pw / 2, py = H / 2 - ph / 2;
+            float pw = 520, ph = 150 + 46.0f * karts.size(), px = W / 2 - pw / 2, py = H / 2 - ph / 2;
             Panel(px, py, pw, ph, 0.7f);
             Text("РЕЗУЛЬТАТЫ", W / 2, py + 18, 42, Color{ 255, 214, 60, 255 }, 1);
             std::vector<int> ord(karts.size());
@@ -496,12 +496,12 @@ static void RunShots(Game& g, const char* dir) {
     for (int i = 0; i < 150; i++) g.Step(dt);
     g.SaveShot(dir, "01_menu.png");
     {
-        // все четыре гонщика в ряд
+        // все гонщики в ряд
         Track& T = g.world.track;
         int si = 40;
         const TrackSample& S = T.At(si);
-        float lats[] = { -4.5f, -1.5f, 1.5f, 4.5f };
-        for (int i = 0; i < 4; i++) {
+        float lats[SPECIES_COUNT] = { -6.0f, -3.0f, 0.0f, 3.0f, 6.0f };
+        for (int i = 0; i < SPECIES_COUNT; i++) {
             Kart& k = g.karts[i];
             int ch = i == 0 ? 0 : g.karts[i].ch;
             (void)ch;
@@ -510,9 +510,9 @@ static void RunShots(Game& g, const char* dir) {
             k.up = S.up; k.speed = 0; k.hint = si;
         }
         g.camOverride = true;
-        g.camShot.position = Vector3Add(T.PointAt(si - 6, 0), { 0, 1.9f, 0 });
+        g.camShot.position = Vector3Add(T.PointAt(si - 7, 0), { 0, 2.1f, 0 });
         g.camShot.target = Vector3Add(T.PointAt(si, 0), { 0, 1.2f, 0 });
-        g.camShot.up = { 0, 1, 0 }; g.camShot.fovy = 42; g.camShot.projection = CAMERA_PERSPECTIVE;
+        g.camShot.up = { 0, 1, 0 }; g.camShot.fovy = 50; g.camShot.projection = CAMERA_PERSPECTIVE;
         g.heroNames = true;
         g.SaveShot(dir, "08_heroes.png");
         g.heroNames = false;
@@ -524,7 +524,7 @@ static void RunShots(Game& g, const char* dir) {
     for (int i = 0; i < 70; i++) g.Step(dt);
     {
         Track& T = g.world.track;
-        const TrackSample& S = T.At((int)T.s.size() - 16);
+        const TrackSample& S = T.At((int)T.s.size() - 21);
         g.camOverride = true;
         g.camShot.position = Vector3Add(Vector3Add(S.pos, Vector3Scale(S.right, -5.5f)), { 0, 3.2f, 0 });
         g.camShot.target = Vector3Add(T.At(2).pos, { 0, 3.5f, 0 });
@@ -585,6 +585,39 @@ static void RunShots(Game& g, const char* dir) {
     g.SaveShot(dir, "09_menu_gamepad_ps.png");
     gPad.style = PAD_STYLE_XBOX;
     g.forcePadHints = false;
+
+    // новый гонщик — футболист Финт: меню, крупный план и кубок на финише
+    g.playerChar = FOOTBALLER;
+    g.SetupRace();
+    g.state = MENU; g.stateTime = 0;
+    for (int i = 0; i < 150; i++) g.Step(dt);
+    g.SaveShot(dir, "11_fint_menu.png");
+    {
+        Track& T = g.world.track;
+        Kart& p = g.Player();
+        int si = 60;
+        const TrackSample& S = T.At(si);
+        p.pos = T.PointAt(si, 0, 0.02f);
+        p.yaw = p.moveYaw = atan2f(S.fwd.x, S.fwd.z);
+        p.up = S.up; p.speed = 0; p.hint = si; p.lean = 0; p.steerVis = 0;
+        for (size_t i = 1; i < g.karts.size(); i++) g.karts[i].pos = T.PointAt(si + 40 + (int)i * 6, 0, 0.02f);
+        Vector3 f = p.Fwd();
+        Vector3 r = Vector3Normalize(Vector3CrossProduct(f, { 0, 1, 0 }));
+        g.camOverride = true;
+        g.camShot.position = Vector3Add(Vector3Add(p.pos, Vector3Add(Vector3Scale(r, -2.6f), Vector3Scale(f, 3.4f))), { 0, 1.5f, 0 });
+        g.camShot.target = Vector3Add(p.pos, { 0, 0.95f, 0 });
+        g.camShot.up = { 0, 1, 0 }; g.camShot.fovy = 45; g.camShot.projection = CAMERA_PERSPECTIVE;
+        g.state = RACE;
+        g.time = 0.6f;
+        g.SaveShot(dir, "12_fint_closeup.png");
+        p.finished = true;
+        g.time = 2.3f;
+        g.camShot.position = Vector3Add(Vector3Add(p.pos, Vector3Add(Vector3Scale(r, -1.6f), Vector3Scale(f, 4.2f))), { 0, 1.9f, 0 });
+        g.camShot.target = Vector3Add(p.pos, { 0, 1.35f, 0 });
+        g.SaveShot(dir, "13_fint_cup.png");
+        g.camOverride = false;
+        g.state = MENU;
+    }
 }
 
 int main(int argc, char** argv) {
