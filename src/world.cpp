@@ -30,6 +30,11 @@ static Color Gray(float v, float r = 1, float g = 1, float b = 1) {
     return Color{ (unsigned char)Clamp(v * r * 255, 0, 255), (unsigned char)Clamp(v * g * 255, 0, 255), (unsigned char)Clamp(v * b * 255, 0, 255), 255 };
 }
 
+bool World::Free(float x, float z, float r) const {
+    for (const Vector3& k : keepOut) if ((x - k.x) * (x - k.x) + (z - k.y) * (z - k.y) < (k.z + r) * (k.z + r)) return false;
+    return true;
+}
+
 void World::BuildTextures(Font font) {
     // асфальт: u — поперёк дороги, v — вдоль (12 м на повтор)
     texAsphalt = TexFromFn(512, 512, [](float u, float v, int x, int y) {
@@ -66,6 +71,29 @@ void World::BuildTextures(Font font) {
         if (edge < 0.05f) return Color{ 255, 220, 60, 255 };
         return on ? Color{ 120, 245, 255, 255 } : Color{ 18, 40, 120, 255 };
     });
+    // кирпич из сырца: ряды со сдвигом, швы темнее
+    texBrick = TexFromFn(256, 256, [](float u, float v, int x, int y) {
+        int row = (int)(v * 8);
+        float uu = u * 4 + (row % 2) * 0.5f;
+        float fu = uu - floorf(uu), fv = v * 8 - row;
+        float n = TileFbm(u * 16, v * 16, 16, 4);
+        float g = 0.86f + (n - 0.5f) * 0.22f + (Hash2((int)floorf(uu) + row * 31, row) - 0.5f) * 0.12f;
+        if (fu < 0.04f || fv < 0.08f) g = 0.58f + n * 0.1f;
+        return Gray(g);
+    });
+    // изразцы: восьмиконечные звёзды, бирюза, синева и белый
+    texTile = TexFromFn(256, 256, [](float u, float v, int, int) {
+        float fu = u * 4 - floorf(u * 4) - 0.5f, fv = v * 4 - floorf(v * 4) - 0.5f;
+        float a = fabsf(fu) + fabsf(fv), b = fmaxf(fabsf(fu), fabsf(fv));
+        float star = fminf(a * 0.75f, b);
+        Color c;
+        if (star < 0.16f) c = Color{ 250, 246, 236, 255 };
+        else if (star < 0.24f) c = Color{ 236, 184, 60, 255 };
+        else if (star < 0.36f) c = Color{ 24, 150, 170, 255 };
+        else c = Color{ 20, 60, 140, 255 };
+        if (fabsf(star - 0.24f) < 0.015f || fabsf(star - 0.36f) < 0.015f) c = Color{ 245, 245, 240, 255 };
+        return c;
+    });
     // баннер арки старта
     {
         int W = 1024, H = 64;
@@ -77,8 +105,9 @@ void World::BuildTextures(Font font) {
                 ImageDrawPixel(&img, x, y, k);
                 ImageDrawPixel(&img, W - 1 - x, y, k);
             }
-        const char* txt = "ТУРБО КАРТ";
+        const char* txt = theme->banner;
         float fs = 52;
+        while (fs > 24 && MeasureTextEx(font, txt, fs, 4).x > W - 230) fs -= 2;
         Vector2 sz = MeasureTextEx(font, txt, fs, 4);
         ImageDrawTextEx(&img, font, txt, { (W - sz.x) / 2 + 3, (H - sz.y) / 2 + 3 }, fs, 4, Color{ 60, 0, 10, 255 });
         ImageDrawTextEx(&img, font, txt, { (W - sz.x) / 2, (H - sz.y) / 2 }, fs, 4, Color{ 255, 236, 120, 255 });
@@ -96,7 +125,7 @@ void World::Add(MeshBuilder& b, Texture2D tex, float spec, float emissive, float
 }
 
 // камень: сфера, смещённая шумом, с гранёными нормалями
-static void AddRock(MeshBuilder& mb, const Mesh& sphere, Vector3 pos, Vector3 scale, float rot, Color col) {
+void AddRock(MeshBuilder& mb, const Mesh& sphere, Vector3 pos, Vector3 scale, float rot, Color col) {
     Matrix xf = MatrixMultiply(MatrixMultiply(MatrixScale(scale.x, scale.y, scale.z), MatrixRotateY(rot)), MatrixTranslate(pos.x, pos.y, pos.z));
     auto P = [&](int i) {
         Vector3 p = { sphere.vertices[i * 3], sphere.vertices[i * 3 + 1], sphere.vertices[i * 3 + 2] };
@@ -113,10 +142,14 @@ static void AddRock(MeshBuilder& mb, const Mesh& sphere, Vector3 pos, Vector3 sc
     }
 }
 
-void World::Build(Font font, bool high) {
-    track.Build();
+void World::Build(Font font, int id, bool high) {
+    themeId = id;
+    theme = &kThemes[id];
+    const TrackTheme& th = *theme;
+    track.Build(th);
     BuildTextures(font);
     Track& T = track;
+    keepOut.clear(); padItems.clear(); glowItems.clear(); sights.clear();
     int n = (int)T.s.size();
     Rng rng(20261213);
 
@@ -133,6 +166,7 @@ void World::Build(Font font, bool high) {
                 L[j * (N + 1) + i] = pr.lateral;
                 float h = T.TerrainHeight(x, z);
                 if (fabsf(pr.lateral) < T.wallOffset + 1.0f) h = T.RoadHeight(pr, pr.lateral) - 0.45f;
+                if (!T.cuts.empty()) { float ch; if (T.CutDist(x, z, &ch) < T.cuts[0].half + 1.5f) h = fminf(h, ch - 0.45f); }
                 // спад к морю по краям
                 float r = sqrtf((x - cx) * (x - cx) + (z - cz) * (z - cz));
                 float fall = Clamp((r - 430) / 70.0f, 0, 1);
@@ -148,16 +182,24 @@ void World::Build(Font font, bool high) {
             uv = { x / 7.0f, z / 7.0f };
             float slope = 1 - nr.y;
             float g1 = Fbm(x * 0.025f, z * 0.025f, 3), g2 = Fbm(x * 0.006f + 11, z * 0.006f - 4, 3);
-            Color grass = ColorLerp3(Color{ 84, 148, 58, 255 }, Color{ 128, 172, 70, 255 }, g1);
-            grass = ColorLerp3(grass, Color{ 58, 112, 50, 255 }, Clamp((g2 - 0.45f) * 3, 0, 1));
+            Color grass = ColorLerp3(th.grassA, th.grassB, g1);
+            grass = ColorLerp3(grass, th.grassC, Clamp((g2 - 0.45f) * 3, 0, 1));
+            // поля: пшеница (Саразм), хлопок (Хульбук)
+            if (th.landmark == LM_SARAZM || th.landmark == LM_HULBUK) {
+                float fld = Fbm(x * 0.012f + 40, z * 0.012f - 13, 2);
+                float stripe = 0.5f + 0.5f * sinf((x * 0.6f + z * 0.8f) * 0.9f);
+                Color fc = th.landmark == LM_SARAZM ? Color{ 214, 186, 92, 255 } : Color{ 120, 150, 70, 255 };
+                if (th.landmark == LM_HULBUK && stripe > 0.6f) fc = Color{ 226, 228, 220, 255 };
+                grass = ColorLerp3(grass, fc, Clamp((fld - 0.55f) * 8, 0, 1) * (0.75f + 0.25f * stripe));
+            }
             float lat = fabsf(L[j * (N + 1) + i]);
-            if (lat < T.wallOffset + 6) grass = ColorLerp3(grass, Color{ 116, 164, 72, 255 }, 0.5f);
-            Color sand = { 226, 204, 152, 255 }, rock = { 128, 118, 108, 255 }, cliff = { 150, 120, 96, 255 };
+            if (lat < T.wallOffset + 6) grass = ColorLerp3(grass, ColorLerp3(th.shoulderA, th.shoulderB, 0.5f), 0.5f);
+            Color sand = th.sand, rock = th.rock, cliff = th.cliff;
             c = grass;
             c = ColorLerp3(c, sand, Clamp((T.waterLevel + 2.5f - h) / 2.0f, 0, 1));
             c = ColorLerp3(c, ColorLerp3(rock, cliff, g1), Clamp((slope - 0.28f) * 4.0f, 0, 1));
             c = ColorLerp3(c, rock, Clamp((h - 50) / 25.0f, 0, 1) * 0.8f);
-            c = ColorLerp3(c, Color{ 245, 248, 255, 255 }, Clamp((h - 95) / 15.0f, 0, 1) * Clamp(1.2f - slope * 2, 0, 1));
+            c = ColorLerp3(c, Color{ 245, 248, 255, 255 }, Clamp((h - th.snowLine) / 15.0f, 0, 1) * Clamp(1.3f - slope * 1.6f, 0, 1));
         };
         MeshBuilder mb;
         for (int j = 0; j < N; j++)
@@ -194,7 +236,7 @@ void World::Build(Font font, bool high) {
     // ---------- поребрики и обочина ----------
     {
         MeshBuilder curb, shoulder;
-        Color red = { 226, 36, 40, 255 }, wht = { 245, 245, 245, 255 };
+        Color red = th.curbA, wht = th.curbB;
         for (int i = 0; i < n; i++) {
             const TrackSample &A = T.At(i), &B = T.At(i + 1);
             Color c = ((i / 2) % 2 == 0) ? red : wht;
@@ -212,8 +254,8 @@ void World::Build(Font font, bool high) {
                 Vector3 s0 = T.PointAt(i, w0, 0.0f), s1 = T.PointAt(i, w1, 0.0f);
                 Vector3 t0 = T.PointAt(i + 1, w0, 0.0f), t1 = T.PointAt(i + 1, w1, 0.0f);
                 float g = Fbm(s0.x * 0.05f, s0.z * 0.05f, 3);
-                Color gc = ColorLerp3(Color{ 102, 156, 62, 255 }, Color{ 134, 176, 74, 255 }, g);
-                Color gc2 = ColorLerp3(Color{ 102, 156, 62, 255 }, Color{ 134, 176, 74, 255 }, Fbm(t0.x * 0.05f, t0.z * 0.05f, 3));
+                Color gc = ColorLerp3(th.shoulderA, th.shoulderB, g);
+                Color gc2 = ColorLerp3(th.shoulderA, th.shoulderB, Fbm(t0.x * 0.05f, t0.z * 0.05f, 3));
                 Vector3 nrm = Vector3Scale(A.up, 1);
                 Vector3 geo = Vector3CrossProduct(Vector3Subtract(t0, s0), Vector3Subtract(t1, s0));
                 Vector2 u0 = { s0.x / 7, s0.z / 7 }, u1 = { s1.x / 7, s1.z / 7 }, u2 = { t1.x / 7, t1.z / 7 }, u3 = { t0.x / 7, t0.z / 7 };
@@ -228,12 +270,15 @@ void World::Build(Font font, bool high) {
     // ---------- ограждения ----------
     {
         MeshBuilder mb;
-        Color red = { 230, 44, 44, 255 }, wht = { 244, 244, 244, 255 }, blue = { 40, 90, 220, 255 };
+        Color red = th.wallA, wht = th.wallB, blue = th.wallC;
         for (int i = 0; i < n; i++) {
             const TrackSample& A = T.At(i);
             bool curve = fabsf(A.curv) > 0.012f;
             Color c = ((i / 3) % 2 == 0) ? (curve ? red : blue) : wht;
             for (int side = -1; side <= 1; side += 2) {
+                bool gap = false;
+                for (const Shortcut& sc : T.cuts) if (sc.side == side && T.InGap(sc, i)) gap = true;
+                if (gap) continue;
                 float in = side * T.wallOffset, out = side * (T.wallOffset + 0.8f);
                 Vector3 a0 = T.PointAt(i, in, -0.4f), a1 = T.PointAt(i, in, 1.05f);
                 Vector3 b0 = T.PointAt(i + 1, in, -0.4f), b1 = T.PointAt(i + 1, in, 1.05f);
@@ -359,6 +404,9 @@ void World::Build(Font font, bool high) {
         UnloadMesh(cube); UnloadMesh(ball);
     }
 
+    BuildShortcuts();
+    BuildLandmarks(high);
+
     // ---------- растительность и камни ----------
     {
         MeshBuilder mb;
@@ -366,13 +414,15 @@ void World::Build(Font font, bool high) {
         Mesh cyl = GenMeshCylinder(1, 1, high ? 10 : 6);
         Mesh cone = GenMeshCone(1, 1, high ? 10 : 6);
         Mesh rockS = GenMeshSphere(1, 5, 7);
-        int trees = high ? 420 : 160, rocks = high ? 120 : 50, bushes = high ? 260 : 80;
+        int trees = high ? th.trees : th.trees / 3, rocks = high ? th.rocks : th.rocks / 3, bushes = high ? th.bushes : th.bushes / 3;
         auto place = [&](float minLat, Vector3& out, float& h, float maxR) {
             for (int tries = 0; tries < 40; tries++) {
                 float a = rng.range(0, 2 * PI), r = sqrtf(rng.f()) * maxR;
                 float x = 10 + cosf(a) * r, z = 40 + sinf(a) * r * 1.05f;
                 TrackProj pr = T.Project({ x, 0, z });
                 if (fabsf(pr.lateral) < minLat) continue;
+                if (!T.cuts.empty() && T.CutDist(x, z) < T.cuts[0].wall + 2.5f) continue;
+                if (!Free(x, z, 2.0f)) continue;
                 h = T.TerrainHeight(x, z);
                 if (h < T.waterLevel + 0.6f) continue;
                 out = { x, h, z };
@@ -383,8 +433,48 @@ void World::Build(Font font, bool high) {
         auto tree = [&](Vector3 p, float h) {
             float s = rng.range(0.8f, 1.5f);
             bool sandy = h < T.waterLevel + 3.5f;
-            int type = sandy ? 2 : (h > 30 || rng.f() < 0.35f ? 1 : 0);
+            // тип дерева по весам темы; на песке у моря — пальмы, высоко в горах — хвойные
+            float wsum = 0;
+            for (int q = 0; q < 6; q++) if (q != 2) wsum += th.treeW[q];
+            float pick = rng.f() * wsum;
+            int type = 0;
+            for (int q = 0; q < 6; q++) { if (q == 2) continue; pick -= th.treeW[q]; if (pick <= 0) { type = q; break; } }
+            if (sandy && th.treeW[2] > 0) type = 2;
+            else if (h > 30 && th.treeW[1] > 0) type = 1;
+            else if (h > 30 && th.treeW[4] > 0) type = 4;
             Color trunk = { 120, 82, 52, 255 };
+            if (type == 3) { // тополь: высокий и узкий
+                float th2 = 2.0f * s;
+                mb.AddMesh(cyl, TRS({ p.x, p.y - 0.3f, p.z }, { 0, 0, 0 }, { 0.26f * s, th2 + 0.3f, 0.26f * s }), Color{ 150, 140, 120, 255 });
+                Color leaf = ColorFromHSV(rng.range(78, 105), rng.range(0.5f, 0.7f), rng.range(0.5f, 0.72f));
+                for (int q = 0; q < 3; q++)
+                    mb.AddMesh(sph, TRS({ p.x, p.y + th2 + (2.2f + q * 2.6f) * s, p.z }, { 0, rng.f() * 3, 0 }, { (1.25f - q * 0.25f) * s, 2.4f * s, (1.25f - q * 0.25f) * s }), ColorScale(leaf, 0.92f + q * 0.06f));
+                return;
+            }
+            if (type == 4) { // арча: низкая, тёмная, кривой ствол
+                float lean = rng.range(-0.35f, 0.35f);
+                mb.AddMesh(cyl, TRS({ p.x, p.y - 0.3f, p.z }, { lean, 0, lean * 0.5f }, { 0.36f * s, 2.2f * s, 0.36f * s }), Color{ 110, 84, 64, 255 });
+                Color leaf = ColorFromHSV(rng.range(110, 150), 0.45f, rng.range(0.3f, 0.42f));
+                for (int q = 0; q < 4; q++) {
+                    float a = q * 1.7f + rng.f();
+                    Vector3 c = { p.x + cosf(a) * 0.9f * s + lean * 1.6f * s, p.y + (1.8f + q * 0.5f) * s, p.z + sinf(a) * 0.9f * s };
+                    mb.AddMesh(sph, TRS(c, { 0, a, 0 }, { 1.3f * s, 0.8f * s, 1.1f * s }), ColorScale(leaf, 0.9f + 0.07f * q));
+                }
+                return;
+            }
+            if (type == 5) { // цветущий абрикос
+                float th2 = 1.8f * s;
+                mb.AddMesh(cyl, TRS({ p.x, p.y - 0.3f, p.z }, { 0, 0, 0 }, { 0.28f * s, th2 + 0.3f, 0.28f * s }), Color{ 104, 76, 56, 255 });
+                bool pink = rng.f() < 0.6f;
+                for (int q = 0; q < 4; q++) {
+                    float ang = q * 2.1f + rng.f(), rr = q == 0 ? 0 : 1.0f * s;
+                    Vector3 c = { p.x + cosf(ang) * rr, p.y + th2 + 1.0f * s + (q == 0 ? 0.6f * s : 0), p.z + sinf(ang) * rr };
+                    Color bl = pink ? Color{ 250, 196, 214, 255 } : Color{ 250, 246, 240, 255 };
+                    if (q == 3) bl = Color{ 120, 168, 76, 255 };
+                    mb.AddMesh(sph, TRS(c, { 0, ang, 0 }, { 1.4f * s, 1.1f * s, 1.4f * s }), ColorScale(bl, 0.94f + 0.03f * q));
+                }
+                return;
+            }
             if (type == 0) { // лиственное «пушистое» дерево
                 float th = 3.0f * s;
                 mb.AddMesh(cyl, TRS({ p.x, p.y - 0.3f, p.z }, { 0, 0, 0 }, { 0.32f * s, th + 0.3f, 0.32f * s }), trunk);
@@ -427,7 +517,7 @@ void World::Build(Font font, bool high) {
             tree(p, h);
         }
         // лес вдоль трассы — чтобы по бокам всегда было на что смотреть
-        int near = high ? 340 : 110;
+        int near = high ? th.nearTrees : th.nearTrees / 3;
         for (int k = 0; k < near; k++) {
             int i = (int)(rng.f() * n);
             float side = rng.f() < 0.5f ? -1.0f : 1.0f;
@@ -436,6 +526,8 @@ void World::Build(Font font, bool high) {
             TrackProj pr = T.Project(p);
             if (fabsf(pr.lateral) < T.wallOffset + 5) continue;
             if (i > n - 30 && side < 0) continue; // место трибуны
+            if (!T.cuts.empty() && T.CutDist(p.x, p.z) < T.cuts[0].wall + 2.5f) continue;
+            if (!Free(p.x, p.z, 2.0f)) continue;
             float h = T.TerrainHeight(p.x, p.z);
             if (h < T.waterLevel + 0.6f) continue;
             tree({ p.x, h, p.z }, h);
@@ -459,7 +551,7 @@ void World::Build(Font font, bool high) {
             Vector3 p; float h;
             if (!place(T.wallOffset + 3, p, h, 420)) continue;
             float s = rng.range(0.8f, 3.2f);
-            AddRock(mb, rockS, { p.x, p.y + 0.2f * s, p.z }, { s * rng.range(1.0f, 1.6f), s * rng.range(0.6f, 1.0f), s }, rng.range(0, 6), Color{ 150, 142, 132, 255 });
+            AddRock(mb, rockS, { p.x, p.y + 0.2f * s, p.z }, { s * rng.range(1.0f, 1.6f), s * rng.range(0.6f, 1.0f), s }, rng.range(0, 6), ColorLerp3(th.rock, Color{ 150, 142, 132, 255 }, 0.5f));
         }
         Add(mb, texNoise, 0.12f, 0, 0.3f, true);
         UnloadMesh(sph); UnloadMesh(cyl); UnloadMesh(cone); UnloadMesh(rockS);
@@ -472,6 +564,94 @@ void World::Build(Font font, bool high) {
 void World::Unload() {
     for (Mesh& m : meshes) UnloadMesh(m);
     meshes.clear(); items.clear();
-    Texture2D* t[] = { &texAsphalt, &texGrass, &texNoise, &texChecker, &texPad, &texBanner };
-    for (Texture2D* x : t) UnloadTexture(*x);
+    padItems.clear(); glowItems.clear(); keepOut.clear();
+    Texture2D* t[] = { &texAsphalt, &texGrass, &texNoise, &texChecker, &texPad, &texBanner, &texBrick, &texTile };
+    for (Texture2D* x : t) { UnloadTexture(*x); *x = Texture2D{}; }
+}
+
+// ---------- тайные пути: грунтовая дорога, каменные стенки, фонари, арки ----------
+void World::BuildShortcuts() {
+    Track& T = track;
+    const TrackTheme& th = *theme;
+    MeshBuilder road, walls, glow, pad;
+    Mesh cube = GenMeshCube(1, 1, 1), sph = GenMeshSphere(1, 8, 10);
+    for (const Shortcut& c : T.cuts) {
+        int m = (int)c.pts.size();
+        auto rightAt = [&](int i) {
+            Vector3 d = Vector3Subtract(c.pts[std::min(i + 1, m - 1)], c.pts[std::max(i - 1, 0)]);
+            d.y = 0;
+            return Vector3Normalize(Vector3CrossProduct(Vector3Normalize(d), { 0, 1, 0 }));
+        };
+        int hint = c.a;
+        std::vector<bool> inMain(m);
+        for (int i = 0; i < m; i++) {
+            TrackProj pr = T.Project(c.pts[i], hint);
+            hint = pr.i;
+            inMain[i] = fabsf(pr.lateral) < T.wallOffset + 1.0f;
+        }
+        for (int i = 0; i + 1 < m; i++) {
+            Vector3 r0 = rightAt(i), r1 = rightAt(i + 1);
+            Vector3 a = c.pts[i], b = c.pts[i + 1];
+            float lift = 0.07f;
+            Vector3 a0 = Vector3Add(a, Vector3Add(Vector3Scale(r0, -c.half), { 0, lift, 0 })), a1 = Vector3Add(a, Vector3Add(Vector3Scale(r0, c.half), { 0, lift, 0 }));
+            Vector3 b0 = Vector3Add(b, Vector3Add(Vector3Scale(r1, -c.half), { 0, lift, 0 })), b1 = Vector3Add(b, Vector3Add(Vector3Scale(r1, c.half), { 0, lift, 0 }));
+            float va = c.dist[i] / 6.0f, vb = c.dist[i + 1] / 6.0f;
+            Color rc = ColorScale(th.cutRoad, 0.92f + 0.16f * Fbm(a.x * 0.1f, a.z * 0.1f, 2));
+            road.QuadN(a0, b0, b1, a1, { 0, 1, 0 }, { 0, va }, { 0, vb }, { 1, vb }, { 1, va }, rc);
+            // стенки из камня; там, где путь идёт по трассе, их нет
+            for (int sd = -1; sd <= 1; sd += 2) {
+                if (inMain[i] || inMain[i + 1]) continue;
+                Vector3 p0 = Vector3Add(a, Vector3Scale(r0, sd * c.wall)), p1 = Vector3Add(b, Vector3Scale(r1, sd * c.wall));
+                Vector3 mid = Vector3Scale(Vector3Add(p0, p1), 0.5f);
+                float len = Vector3Distance(p0, p1) + 0.3f;
+                float yaw = atan2f(p1.x - p0.x, p1.z - p0.z);
+                float hgt = 1.0f + 0.25f * Hash2(i, sd + 5);
+                walls.AddMesh(cube, TRS({ mid.x, mid.y + hgt / 2 - 0.3f, mid.z }, { 0, yaw, 0 }, { 0.8f, hgt + 0.6f, len }), ColorScale(th.cutWall, 0.9f + 0.2f * Hash2(i, sd)));
+                // фонари
+                if (i % 8 == 4 && ((i / 8) % 2 == (sd > 0))) {
+                    Vector3 lp = Vector3Add(mid, Vector3Scale(sd > 0 ? r0 : Vector3Negate(r0), -0.2f));
+                    walls.AddMesh(cube, TRS({ lp.x, lp.y + 1.6f, lp.z }, { 0, yaw, 0 }, { 0.16f, 2.6f, 0.16f }), Color{ 70, 60, 50, 255 });
+                    glow.AddMesh(sph, TRS({ lp.x, lp.y + 3.05f, lp.z }, { 0, 0, 0 }, { 0.3f, 0.36f, 0.3f }), Color{ 255, 196, 90, 255 });
+                }
+            }
+        }
+        // приметы съезда: два столбика с бирюзовыми огоньками
+        for (int e = 0; e < 2; e++) {
+            int i = e == 0 ? m / 9 : m - 1 - m / 9;
+            Vector3 r = rightAt(i);
+            for (int sd = -1; sd <= 1; sd += 2) {
+                Vector3 p = Vector3Add(c.pts[i], Vector3Scale(r, sd * (c.half + 0.6f)));
+                walls.AddMesh(cube, TRS({ p.x, p.y + 1.0f, p.z }, { 0, 0, 0 }, { 0.5f, 2.6f, 0.5f }), ColorScale(th.cutWall, 0.8f));
+                glow.AddMesh(sph, TRS({ p.x, p.y + 2.55f, p.z }, { 0, 0, 0 }, { 0.42f, 0.42f, 0.42f }), Color{ 90, 240, 255, 255 });
+            }
+        }
+        // арки посреди пути — будто проезд сквозь старые руины
+        for (int q = 0; q < 3; q++) {
+            int i = m / 2 + (q - 1) * 9;
+            Vector3 r = rightAt(i), p = c.pts[i];
+            float yaw = atan2f(r.x, r.z) + PI / 2;
+            for (int sd = -1; sd <= 1; sd += 2) {
+                Vector3 pp = Vector3Add(p, Vector3Scale(r, sd * (c.half + 0.5f)));
+                walls.AddMesh(cube, TRS({ pp.x, pp.y + 2.2f, pp.z }, { 0, yaw, 0 }, { 1.2f, 5.6f, 1.2f }), th.cutWall);
+            }
+            walls.AddMesh(cube, TRS({ p.x, p.y + 5.4f, p.z }, { 0, yaw, 0 }, { 2 * c.half + 2.6f, 1.0f, 1.3f }), ColorScale(th.cutWall, 0.85f));
+        }
+        // ускоритель посередине — награда за найденный путь
+        {
+            int i = m / 2;
+            Vector3 r = rightAt(i), p = Vector3Add(c.pts[i], { 0, 0.09f, 0 });
+            Vector3 f = Vector3Normalize(Vector3Subtract(c.pts[i + 1], c.pts[i - 1]));
+            Vector3 rr = Vector3Scale(r, 1.5f), ff = Vector3Scale(f, 2.6f);
+            Vector3 p0 = Vector3Subtract(Vector3Subtract(p, rr), ff), p1 = Vector3Subtract(Vector3Add(p, rr), ff);
+            Vector3 p2 = Vector3Add(Vector3Add(p, rr), ff), p3 = Vector3Add(Vector3Subtract(p, rr), ff);
+            pad.QuadN(p0, p1, p2, p3, { 0, 1, 0 }, { 0, 1 }, { 1, 1 }, { 1, 0 }, { 0, 0 }, WHITE);
+        }
+    }
+    Add(road, texNoise, 0.08f, 0, 0.02f, false);
+    Add(walls, texBrick, 0.15f, 0, 0.1f, true);
+    Add(glow, texNoise, 0.2f, 2.0f, 0.2f, false);
+    if (!glow.pos.empty()) glowItems.push_back((int)items.size() - 1);
+    Add(pad, texPad, 0.6f, 1.2f, 0, false);
+    if (!pad.pos.empty()) padItems.push_back((int)items.size() - 1);
+    UnloadMesh(cube); UnloadMesh(sph);
 }

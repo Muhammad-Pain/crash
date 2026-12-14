@@ -46,6 +46,8 @@ struct Renderer {
     // уровень графики и доля разрешения; текстуры пересоздаются, только если что-то изменилось
     void Configure(int q, float renderScale);
     void SetQuality(bool hi) { Configure(hi ? GFX_HIGH : GFX_LOW, hi ? 1.0f : scale); }
+    // свет и небо трассы (цвета в sRGB)
+    void SetEnvironment(Vector3 sunDirection, Color sun, float sunIntensity, Color zenithC, Color horizonC, float fog);
 
     void RenderFrame(const std::vector<DrawItem>& items, Camera3D cam, Vector3 shadowFocus, float time,
                      float boost, const std::function<void()>& drawParticles);

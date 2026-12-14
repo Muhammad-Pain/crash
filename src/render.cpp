@@ -400,6 +400,18 @@ void Renderer::RenderFrame(const std::vector<DrawItem>& items, Camera3D cam, Vec
     }
 }
 
+void Renderer::SetEnvironment(Vector3 sd, Color sun, float si, Color zc, Color hc, float fog) {
+    auto L = [](Color c) { return Lin(c.r / 255.0f, c.g / 255.0f, c.b / 255.0f); };
+    sunDir = Vector3Normalize(sd);
+    sunColor = Vector3Scale(L(sun), si);
+    zenith = L(zc);
+    horizon = L(hc);
+    Color sk = { (unsigned char)(zc.r + (hc.r - zc.r) * 0.65f), (unsigned char)(zc.g + (hc.g - zc.g) * 0.65f), (unsigned char)(zc.b + (hc.b - zc.b) * 0.65f), 255 };
+    skyColor = Vector3Scale(L(sk), 0.85f);
+    fogColor = horizon;
+    fogDensity = fog;
+}
+
 void Renderer::Present() {
     BeginDrawing();
     ClearBackground(BLACK);

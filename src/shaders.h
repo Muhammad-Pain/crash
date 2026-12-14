@@ -95,12 +95,8 @@ void main(){
     vec3 V = normalize(viewPos - fragPosition);
     float ndl = max(dot(n,L), 0.0);
     vec3 col;
-    if (quality == 0) {
-        col = albedo*(0.75*ndl + 0.35) + albedo*emissive;
-        finalColor = vec4(col*outScale, base.a);
-        return;
-    }
-    float sh = Shadow(n, L);
+    // низкая графика: тот же свет неба, блик и дымка, только без теней
+    float sh = quality == 0 ? 1.0 : Shadow(n, L);
     float wrap = max((dot(n,L)+0.25)/1.25, 0.0);
     vec3 amb = mix(groundColor, skyColor, n.y*0.5+0.5);
     float ao = mix(0.75, 1.0, clamp(n.y*0.5+0.5, 0.0, 1.0));
@@ -161,9 +157,8 @@ void main(){
     if (h < 0.0) col = mix(horizonColor, horizonColor*0.75, clamp(-h*4.0,0.0,1.0));
     vec3 L = -sunDir;
     float s = max(dot(dir, L), 0.0);
-    if (quality == 0) { finalColor = vec4(col*outScale, 0.0); return; }
     if (h > 0.0) {
-        int oct = quality >= 2 ? 6 : 4;
+        int oct = quality >= 2 ? 6 : quality == 1 ? 4 : 3;
         vec2 uv = dir.xz/(h + 0.12)*1.3 + vec2(time*0.006, time*0.002);
         float c = fbm(uv, oct);
         float dens = smoothstep(0.48, 0.78, c);
@@ -197,7 +192,10 @@ void main(){
     vec3 V = normalize(viewPos - fragPosition);
     vec3 L = -sunDir;
     vec3 deep = vec3(0.01, 0.10, 0.16), shallow = vec3(0.02, 0.32, 0.36);
-    if (quality == 0) { finalColor = vec4(shallow*1.4*outScale, 1.0); return; }
+    if (quality == 0) {
+        float fr0 = 0.25 + 0.6*pow(1.0 - max(V.y, 0.0), 3.0);
+        finalColor = vec4(mix(shallow*1.3, horizonColor*0.85, fr0)*outScale, 1.0); return;
+    }
     vec3 R = reflect(-V, n);
     vec3 sky = mix(horizonColor, zenithColor, pow(clamp(R.y,0.0,1.0),0.45));
     float fres = 0.04 + 0.96*pow(1.0 - max(dot(n,V),0.0), 5.0);

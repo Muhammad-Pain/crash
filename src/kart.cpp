@@ -1,12 +1,17 @@
 #include "kart.h"
 
 const CharacterInfo kCharacters[SPECIES_COUNT] = {
-    { "Шмыг",   "Скунс. Мастер дрифта",         SKUNK,   { 140, 70, 225, 255 }, { 255, 210, 40, 255 },  { 58, 56, 76, 255 },   { 244, 244, 250, 255 }, 0.70f, 0.80f, 0.95f },
-    { "Искра",  "Лиса. Быстрее всех на прямых", FOX,     { 20, 180, 170, 255 }, { 255, 140, 30, 255 },  { 238, 120, 36, 255 }, { 252, 242, 230, 255 }, 0.95f, 0.65f, 0.70f },
-    { "Бандит", "Енот. Резкий старт",           RACCOON, { 252, 196, 30, 255 }, { 40, 40, 48, 255 },    { 130, 130, 142, 255 },{ 214, 214, 220, 255 }, 0.75f, 0.95f, 0.75f },
-    { "Квак",   "Лягушка. Цепкий в поворотах",  FROG,    { 228, 44, 56, 255 },  { 250, 250, 250, 255 }, { 96, 198, 72, 255 },  { 226, 242, 140, 255 }, 0.70f, 0.80f, 0.95f },
+    { "Шмыг",   "Скунс. Мастер дрифта",         SKUNK,   { 140, 70, 225, 255 }, { 255, 210, 40, 255 },  { 58, 56, 76, 255 },   { 244, 244, 250, 255 }, 0.70f, 0.80f, 0.95f,
+      "Облако", "оставляет облако: соперники в нём крутятся" },
+    { "Искра",  "Лиса. Быстрее всех на прямых", FOX,     { 20, 180, 170, 255 }, { 255, 140, 30, 255 },  { 238, 120, 36, 255 }, { 252, 242, 230, 255 }, 0.95f, 0.65f, 0.70f,
+      "Рывок", "огненный рывок вперёд" },
+    { "Бандит", "Енот. Резкий старт",           RACCOON, { 252, 196, 30, 255 }, { 40, 40, 48, 255 },    { 130, 130, 142, 255 },{ 214, 214, 220, 255 }, 0.75f, 0.95f, 0.75f,
+      "Кража", "забирает ускорение у соперника впереди" },
+    { "Квак",   "Лягушка. Цепкий в поворотах",  FROG,    { 228, 44, 56, 255 },  { 250, 250, 250, 255 }, { 96, 198, 72, 255 },  { 226, 242, 140, 255 }, 0.70f, 0.80f, 0.95f,
+      "Прыжок", "высокий прыжок: в воздухе ничто не страшно" },
     // футболист: fur — кожа, fur2 — волосы
-    { "Финт",   "Футболист. Хорош во всём",     FOOTBALLER, { 30, 96, 226, 255 }, { 255, 204, 40, 255 }, { 246, 204, 172, 255 }, { 236, 112, 34, 255 }, 0.82f, 0.82f, 0.82f },
+    { "Финт",   "Футболист. Хорош во всём",     FOOTBALLER, { 30, 96, 226, 255 }, { 255, 204, 40, 255 }, { 246, 204, 172, 255 }, { 236, 112, 34, 255 }, 0.82f, 0.82f, 0.82f,
+      "Удар", "мяч летит вперёд и сбивает соперника" },
 };
 
 void Prims::Init() {
@@ -20,8 +25,10 @@ void Prims::Init() {
 }
 void Prims::Unload() { UnloadMesh(sphere); UnloadMesh(cube); UnloadMesh(cyl); UnloadMesh(cone); UnloadTexture(tex); }
 
+int gAiLevel = 1;
+
 Matrix Kart::Transform() const {
-    Vector3 f = Fwd();
+    Vector3 f = { sinf(yaw + spin), 0, cosf(yaw + spin) };
     f = Vector3Normalize(Vector3Subtract(f, Vector3Scale(up, Vector3DotProduct(f, up))));
     Vector3 x = Vector3Normalize(Vector3CrossProduct(up, f));
     return BasisMatrix(x, up, f, pos);
@@ -36,6 +43,19 @@ void KartUpdate(Kart& k, const KartInput& in, float dt, const Track& T, Particle
     if (k.offroad) maxS *= 0.55f;
     if (k.boostTime > 0) { maxS *= 1.35f; accel *= 2.6f; }
     if (k.finished && !k.player) maxS *= 0.6f;
+    // оглушение: карт крутится и сбрасывает скорость
+    if (k.stun > 0) {
+        k.stun -= dt;
+        maxS *= 0.32f;
+        float u = 1 - Clamp(k.stun / k.stunMax, 0, 1);
+        k.spin = (1 - (1 - u) * (1 - u)) * 4 * PI;
+        if (k.stun <= 0) { k.stun = 0; k.spin = 0; }
+        if (k.speed > maxS) k.speed = Damp(k.speed, maxS, 3.0f, dt);
+    }
+    k.leap = fmaxf(0, k.leap - dt);
+    k.abilityCd = fmaxf(0, k.abilityCd - dt);
+    k.abilityFlash = fmaxf(0, k.abilityFlash - dt);
+    k.secretMsg = fmaxf(0, k.secretMsg - dt);
 
     // скорость
     if (in.throttle > 0.05f) {
@@ -87,23 +107,21 @@ void KartUpdate(Kart& k, const KartInput& in, float dt, const Track& T, Particle
     k.pos.x += dir.x * k.speed * dt;
     k.pos.z += dir.z * k.speed * dt;
 
-    // привязка к трассе
+    // привязка к трассе или к тайному пути
     TrackProj pr = T.Project(k.pos, k.hint);
-    k.hint = pr.i;
-    k.lateral = pr.lateral;
-    Vector3 rh = Vector3Normalize({ pr.right.x, 0, pr.right.z });
-    float lim = T.wallOffset - 1.0f;
+    int n = (int)T.s.size();
     k.wallHit = fmaxf(0, k.wallHit - dt);
-    if (fabsf(k.lateral) > lim) {
-        float side = k.lateral > 0 ? 1.0f : -1.0f;
-        float push = side * lim - k.lateral;
+    auto wallClamp = [&](Vector3 rh, Vector3 along, float& lat, float lim) {
+        if (fabsf(lat) <= lim) return;
+        float side = lat > 0 ? 1.0f : -1.0f;
+        float push = side * lim - lat;
         k.pos = Vector3Add(k.pos, Vector3Scale(rh, push));
-        k.lateral = side * lim;
+        lat = side * lim;
         float into = Vector3DotProduct(dir, Vector3Scale(rh, side));
         if (into > 0.05f) {
             k.speed *= 1.0f - 0.5f * into;
             // поворачиваем вдоль стены
-            float tYaw = atan2f(pr.fwd.x, pr.fwd.z);
+            float tYaw = atan2f(along.x, along.z);
             if (k.speed < 0) tYaw += PI;
             k.yaw = WrapAngle(k.yaw + WrapAngle(tYaw - k.yaw) * 0.35f);
             k.moveYaw = k.yaw;
@@ -115,10 +133,63 @@ void KartUpdate(Kart& k, const KartInput& in, float dt, const Track& T, Particle
                 k.wallHit = 0.25f;
             }
         }
+    };
+    float ground = 0, along = pr.along;
+    Vector3 gUp = pr.up;
+    bool onCut = false;
+    if (k.cut >= 0 && k.cut < (int)T.cuts.size()) {
+        const Shortcut& sc = T.cuts[k.cut];
+        CutProj cp = T.ProjectCut(k.cut, k.pos);
+        bool ends = cp.u < 0.2f || cp.u > 0.8f;
+        if ((ends && fabsf(pr.lateral) < T.halfWidth + T.curbWidth) || cp.u >= 0.999f || cp.u <= 0.001f) k.cut = -1;
+        else {
+            onCut = true;
+            float lat = cp.lateral;
+            // у концов путь сливается с трассой: стенки пути держат, только если карт за ограждением трассы
+            if (!(ends && fabsf(pr.lateral) <= T.wallOffset - 1.0f)) wallClamp(cp.right, cp.fwd, lat, sc.wall - 1.0f);
+            k.lateral = pr.lateral;
+            k.offroad = false;
+            ground = cp.center.y + 0.09f;
+            gUp = Vector3Normalize(Vector3CrossProduct(cp.right, cp.fwd));
+            along = T.At(sc.a).dist + cp.u * sc.arc;
+            if (along >= T.length) along -= T.length;
+            k.hint = (sc.a + (int)(cp.u * T.Ahead(sc.a, sc.b))) % n;
+            // ускоритель посередине пути
+            if (fabsf((cp.u - 0.5f) * sc.length) < 2.6f && fabsf(lat) < 2.0f && k.padCooldown <= 0) {
+                k.boostTime = fmaxf(k.boostTime, 1.6f);
+                k.speed = fmaxf(k.speed, 31.0f);
+                k.padCooldown = 0.5f;
+            }
+        }
     }
-    k.offroad = fabsf(k.lateral) > T.halfWidth + T.curbWidth * 0.6f;
+    if (!onCut) {
+        k.hint = pr.i;
+        k.lateral = pr.lateral;
+        Vector3 rh = Vector3Normalize({ pr.right.x, 0, pr.right.z });
+        float lim = T.wallOffset - 1.0f;
+        // съезд на тайный путь: только для игрока, через проём в ограждении
+        bool inCorridor = false;
+        if (fabsf(k.lateral) > T.halfWidth + T.curbWidth * 0.5f) {
+            for (int ci = 0; ci < (int)T.cuts.size(); ci++) {
+                const Shortcut& sc = T.cuts[ci];
+                if ((k.lateral > 0 ? 1 : -1) != sc.side || !T.InGap(sc, pr.i)) continue;
+                CutProj cp = T.ProjectCut(ci, k.pos);
+                if (fabsf(cp.lateral) < sc.half + 0.6f && cp.u > 0.005f && cp.u < 0.995f) {
+                    inCorridor = true;
+                    if (k.player && fabsf(k.lateral) > T.halfWidth + T.curbWidth) {
+                        k.cut = ci;
+                        if (cp.u < 0.5f) k.secretMsg = 2.2f;
+                    }
+                }
+            }
+        }
+        if (k.cut < 0) wallClamp(rh, pr.fwd, k.lateral, lim);
+        k.offroad = !inCorridor && fabsf(k.lateral) > T.halfWidth + T.curbWidth * 0.6f;
+        ground = T.RoadHeight(pr, k.lateral) + 0.02f;
+        if (k.cut >= 0) ground = fmaxf(ground, T.ProjectCut(k.cut, k.pos).center.y + 0.09f);
+    }
+    (void)n;
 
-    float ground = T.RoadHeight(pr, k.lateral) + 0.02f;
     k.vy -= 26.0f * dt;
     k.pos.y += k.vy * dt;
     if (k.pos.y <= ground) {
@@ -132,11 +203,12 @@ void KartUpdate(Kart& k, const KartInput& in, float dt, const Track& T, Particle
         k.vy = 0;
         k.grounded = true;
     } else k.grounded = k.pos.y < ground + 0.03f;
-    k.up = Vector3Normalize(DampV(k.up, pr.up, 8.0f, dt));
+    k.up = Vector3Normalize(DampV(k.up, gUp, 8.0f, dt));
 
     // ускорители
     k.padCooldown -= dt;
     for (const BoostPad& bp : T.pads) {
+        if (onCut) break;
         int d = abs(pr.i - bp.sample);
         if (d > (int)T.s.size() / 2) d = (int)T.s.size() - d;
         if (d <= 2 && fabsf(k.lateral - bp.lateral) < 2.2f && k.padCooldown <= 0) {
@@ -148,11 +220,11 @@ void KartUpdate(Kart& k, const KartInput& in, float dt, const Track& T, Particle
     k.boostTime = fmaxf(0, k.boostTime - dt);
 
     // прогресс по кругу
-    float delta = pr.along - k.lastAlong;
+    float delta = along - k.lastAlong;
     if (delta < -T.length / 2) delta += T.length;
     if (delta > T.length / 2) delta -= T.length;
     k.progress += delta;
-    k.lastAlong = pr.along;
+    k.lastAlong = along;
     k.lap = (int)floorf(k.progress / T.length) + 1;
 
     // визуальные величины
@@ -227,10 +299,15 @@ KartInput AiInput(Kart& k, const Track& T, float playerProgress, float time) {
     // подтягивание отстающих / придержка лидеров
     float gap = playerProgress - k.progress;
     float rb = Clamp(gap / 120.0f, -1, 1);
-    k.skill = Lerp(k.skill, k.aiPhase > 2.0f ? 0.97f + rb * 0.05f : 0.94f + rb * 0.06f, 0.02f);
-    // дрифт в длинных поворотах
+    float target;
+    if (gAiLevel <= 0) target = (k.aiPhase > 2.0f ? 0.89f : 0.87f) + rb * 0.04f;          // лёгкие
+    else if (gAiLevel == 1) target = k.aiPhase > 2.0f ? 0.97f + rb * 0.05f : 0.94f + rb * 0.06f;
+    else target = (k.aiPhase > 2.0f ? 1.0f : 0.985f) + rb * 0.04f;                         // сильные
+    k.skill = Lerp(k.skill, target, 0.02f);
+    // дрифт в длинных поворотах: сильные боты дрифтуют чаще, лёгкие — редко
+    float driftWin = gAiLevel <= 0 ? 0.2f : gAiLevel == 1 ? 0.5f : 0.9f;
     if (!k.drifting) {
-        if (maxC > 0.020f && k.speed > 16 && fabsf(in.steer) > 0.3f && fmodf(time + k.aiPhase, 1.0f) < 0.5f) in.drift = true;
+        if (maxC > 0.020f && k.speed > 16 && fabsf(in.steer) > 0.3f && fmodf(time + k.aiPhase, 1.0f) < driftWin) in.drift = true;
     } else {
         in.drift = maxC > 0.010f && k.driftTime < 2.9f;
         // держим рулём нужный радиус
@@ -290,6 +367,11 @@ struct PartSink {
 static const Color kGold = { 255, 198, 46, 255 };
 
 // футбольный мяч: белый шар с тёмными пятнами по вершинам икосаэдра
+static void DrawBall(PartSink& D, Vector3 c, float r, float spin);
+void DrawFootball(const Prims& P, std::vector<DrawItem>& out, Vector3 c, float r, float spin) {
+    PartSink S{ P, out, MatrixIdentity() };
+    DrawBall(S, c, r, spin);
+}
 static void DrawBall(PartSink& D, Vector3 c, float r, float spin) {
     D.Sphere(c, { r, r, r }, { 248, 248, 250, 255 }, 0.5f);
     const float g = 1.618f;
