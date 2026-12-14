@@ -7,10 +7,29 @@
 #include "kart.h"
 #include "particles.h"
 #include "input.h"
+#include "touch.h"
 #include <algorithm>
 #include <string>
 
 enum State { MENU, COUNTDOWN, RACE, FINISHED };
+
+// Настройка графики: авто (подбирается под скорость устройства) или вручную
+enum GfxMode { GFXM_AUTO = 0, GFXM_LOW, GFXM_MEDIUM, GFXM_HIGH, GFXM_COUNT };
+static const char* kGfxNames[] = { "авто", "низкая", "средняя", "высокая" };
+static const char* kQualityNames[] = { "низкая", "средняя", "высокая" };
+
+// Лестница автонастройки: уровень графики и доля разрешения экрана для 3D
+struct GfxStep { int q; float scale; };
+static const GfxStep kLadder[] = {
+    { GFX_LOW, 0.6f }, { GFX_LOW, 0.8f }, { GFX_MEDIUM, 0.7f }, { GFX_MEDIUM, 0.85f }, { GFX_HIGH, 0.8f }, { GFX_HIGH, 1.0f },
+};
+static const int kLadderCount = (int)(sizeof(kLadder) / sizeof(kLadder[0]));
+
+#if defined(PLATFORM_ANDROID)
+static const bool kPhone = true;
+#else
+static const bool kPhone = false;
+#endif
 
 struct Game {
     World world;
@@ -34,7 +53,84 @@ struct Game {
     bool heroNames = false;   // кадр «гонщики»: только имена над героями
     Camera3D camShot{};
 
+    // интерфейс рисуется в своей системе координат: высота 720, ширина по пропорциям экрана
+    float uiW = 1280, uiH = 720, uiScale = 1;
+
+    // настройки
+    int gfxMode = GFXM_HIGH;
+    bool autoGas = true;      // сенсорное управление: карт едет сам, палец нужен только для тормоза
+    // автонастройка графики
+    int autoLevel = 3;
+    float autoT = 0, autoGood = 0, autoUpBlock = 0, autoSinceUp = 1e9f;
+    int autoN = 0, autoSkip = 0;
+
     Kart& Player() { return karts[0]; }
+
+    bool TouchMode() const { return gTouch.enabled && gPad.last != DEVICE_GAMEPAD; }
+
+    void ApplyGfx() {
+        if (gfxMode == GFXM_AUTO) { R.Configure(kLadder[autoLevel].q, kLadder[autoLevel].scale); return; }
+        int q = gfxMode == GFXM_LOW ? GFX_LOW : gfxMode == GFXM_MEDIUM ? GFX_MEDIUM : GFX_HIGH;
+        float s = kPhone ? (q == GFX_LOW ? 0.75f : q == GFX_MEDIUM ? 0.85f : 1.0f) : 1.0f;
+        R.Configure(q, s);
+    }
+    std::string GfxText() const {
+        if (gfxMode == GFXM_AUTO) return std::string("авто (") + kQualityNames[R.quality] + ")";
+        return kGfxNames[gfxMode];
+    }
+    void CycleGfx() {
+        // высокая → средняя → низкая → авто → высокая
+        gfxMode = gfxMode == GFXM_HIGH ? GFXM_MEDIUM : gfxMode == GFXM_MEDIUM ? GFXM_LOW : gfxMode == GFXM_LOW ? GFXM_AUTO : GFXM_HIGH;
+        autoGood = 0; autoT = 0; autoN = 0; autoSkip = 2;
+        ApplyGfx();
+        SaveSettings();
+    }
+
+    // подбор графики под устройство: падает FPS — ниже, долго всё плавно — пробуем выше
+    void AutoGfx(float frameTime) {
+        if (gfxMode != GFXM_AUTO) return;
+        autoUpBlock -= frameTime;
+        autoSinceUp += frameTime;
+        if (autoSkip > 0) { autoSkip--; return; }   // кадр с пересозданием текстур не считаем
+        autoT += fminf(frameTime, 0.25f);
+        autoN++;
+        if (autoT < 1.5f) return;
+        float avg = autoT / autoN;
+        autoT = 0; autoN = 0;
+        if (avg > 1.0f / 45.0f && autoLevel > 0) {
+            autoLevel--;
+            if (autoSinceUp < 12.0f) autoUpBlock = 60.0f;   // только что поднимали — дольше не пробуем
+            autoGood = 0; autoSkip = 3;
+            ApplyGfx();
+            SaveSettings();
+        } else if (avg < 1.0f / 55.0f) {
+            autoGood += 1.5f;
+            if (autoGood >= 6.0f && autoLevel < kLadderCount - 1 && autoUpBlock <= 0) {
+                autoLevel++;
+                autoSinceUp = 0; autoGood = 0; autoSkip = 3;
+                ApplyGfx();
+                SaveSettings();
+            }
+        } else autoGood = 0;
+    }
+
+    void LoadSettings() {
+        if (!kPhone) return;
+        char* txt = LoadFileText("settings.txt");
+        if (!txt) return;
+        int g = gfxMode, a = autoGas ? 1 : 0, l = autoLevel;
+        const char* p = strstr(txt, "gfx="); if (p) g = atoi(p + 4);
+        p = strstr(txt, "autogas="); if (p) a = atoi(p + 8);
+        p = strstr(txt, "level="); if (p) l = atoi(p + 6);
+        UnloadFileText(txt);
+        if (g >= 0 && g < GFXM_COUNT) gfxMode = g;
+        autoGas = a != 0;
+        if (l >= 0 && l < kLadderCount) autoLevel = l;
+    }
+    void SaveSettings() {
+        if (!kPhone) return;
+        SaveFileText("settings.txt", (char*)TextFormat("gfx=%d\nautogas=%d\nlevel=%d\n", gfxMode, autoGas ? 1 : 0, autoLevel));
+    }
 
     void SetupRace() {
         karts.clear();
@@ -69,18 +165,30 @@ struct Game {
         fx.list.clear();
     }
 
-    void Init(bool high) {
+    void Init(int startGfx) {
+        int sw = GetScreenWidth(), sh = GetScreenHeight();
+        // на очень плотных экранах картинку для интерфейса держим не выше 1440 строк
+        if (sh > 1440) { sw = sw * 1440 / sh; sh = 1440; }
+        uiScale = sh / 720.0f;
+        uiH = 720.0f;
+        uiW = sw / uiScale;
+
         int cps[256 + 128], nc = 0;
         for (int c = 32; c < 127; c++) cps[nc++] = c;
         for (int c = 0x400; c < 0x460; c++) cps[nc++] = c;
-        cps[nc++] = 0x2190; cps[nc++] = 0x2192; cps[nc++] = 0x2191; cps[nc++] = 0x2193; cps[nc++] = 0x2014;
+        cps[nc++] = 0x2190; cps[nc++] = 0x2192; cps[nc++] = 0x2191; cps[nc++] = 0x2193; cps[nc++] = 0x2014; cps[nc++] = 0x21BA;
         std::string fp = std::string(GetApplicationDirectory()) + "assets/fonts/DejaVuSans-Bold.ttf";
         if (!FileExists(fp.c_str())) fp = "assets/fonts/DejaVuSans-Bold.ttf";
-        font = LoadFontEx(fp.c_str(), 64, cps, nc);
-        SetTextureFilter(font.texture, TEXTURE_FILTER_BILINEAR);
-        R.Init(GetScreenWidth(), GetScreenHeight(), -6.0f);
-        R.SetQuality(high);
-        world.Build(font, high);
+        // шрифт с запасом по размеру: на экранах телефонов текст остаётся чётким
+        int fsz = (int)Clamp(roundf(64 * uiScale * 1.25f), 64, 128);
+        font = LoadFontEx(fp.c_str(), fsz, cps, nc);
+        GenTextureMipmaps(&font.texture);
+        SetTextureFilter(font.texture, TEXTURE_FILTER_TRILINEAR);
+        R.Init(sw, sh, -6.0f);
+        gfxMode = startGfx;
+        LoadSettings();
+        ApplyGfx();
+        world.Build(font, true);
         R.waterLevel = world.track.waterLevel;
         fx.Init();
         prims.Init();
@@ -105,10 +213,19 @@ struct Game {
         float lf = (IsKeyDown(KEY_A) || IsKeyDown(KEY_LEFT)) ? 1.0f : 0.0f;
         // клавиатура и геймпад работают одновременно
         float gas = fmaxf(up, gPad.Gas()), brk = fmaxf(dn, gPad.Brake());
-        in.throttle = Clamp(gas - brk, -1, 1);
         float keySteer = rt - lf;
         in.steer = keySteer != 0 ? keySteer : gPad.Steer();
         in.drift = IsKeyDown(KEY_SPACE) || IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT) || gPad.Drift();
+        if (TouchMode()) {
+            TouchLayout L = Layout();
+            if (gTouch.steer != 0) in.steer = gTouch.steer;
+            bool tBrake = gTouch.Held(L.brake, L.brakeR * 1.2f, gTouch.steerId);
+            bool tGas = autoGas ? !tBrake : gTouch.Held(L.gas, L.gasR * 1.2f, gTouch.steerId);
+            if (tGas) gas = 1.0f;
+            if (tBrake) { brk = 1.0f; if (autoGas) gas = 0.0f; }
+            if (gTouch.Held(L.drift, L.driftR * 1.2f, gTouch.steerId)) in.drift = true;
+        }
+        in.throttle = Clamp(gas - brk, -1, 1);
         return in;
     }
 
@@ -184,8 +301,99 @@ struct Game {
         float boost = (state == RACE && p.boostTime > 0 && !camOverride) ? Clamp(p.boostTime * 2, 0, 1) : 0;
         R.RenderFrame(items, c, focus, time, boost, [&] { fx.Draw(c, R.particle); });
         BeginTextureMode(R.outRT);
+        rlPushMatrix();
+        rlScalef(uiScale, uiScale, 1);
         DrawHUD();
+        rlPopMatrix();
         EndTextureMode();
+    }
+
+    // ---------- сенсорное управление ----------
+    struct TouchLayout {
+        Vector2 gas, brake, drift; float gasR, brakeR, driftR;
+        Vector2 stickIdle; float stickR;
+        Rectangle pause, reset;
+        // меню
+        Rectangle prevChar, nextChar, start, gfxBtn, gasBtn;
+        // пауза и финиш
+        Rectangle resume, pauseGfx, toMenuBtn, again, finMenu;
+    };
+    TouchLayout Layout() const {
+        TouchLayout L{};
+        float W = uiW, H = uiH;
+        if (autoGas) {
+            L.drift = { W - 150, H - 150 }; L.driftR = 95;
+            L.brake = { W - 335, H - 105 }; L.brakeR = 62;
+            L.gas = { -1000, -1000 }; L.gasR = 0;
+        } else {
+            L.gas = { W - 140, H - 150 }; L.gasR = 92;
+            L.drift = { W - 320, H - 120 }; L.driftR = 72;
+            L.brake = { W - 215, H - 305 }; L.brakeR = 56;
+        }
+        L.stickIdle = { 190, H - 170 }; L.stickR = 95;
+        L.pause = { W - 190 - 96, 30, 80, 80 };
+        L.reset = { W - 190 - 186, 30, 80, 80 };
+        L.prevChar = { W / 2 - 340, H / 2 - 80, 110, 150 };
+        L.nextChar = { W / 2 + 230, H / 2 - 80, 110, 150 };
+        L.start = { W / 2 - 170, H - 126, 340, 92 };
+        float rx = W - 470, ry = H - 290;
+        L.gfxBtn = { rx + 20, ry + 66, 390, 72 };
+        L.gasBtn = { rx + 20, ry + 152, 390, 72 };
+        float pw = 560, ph = 380, px = W / 2 - pw / 2, py = H / 2 - ph / 2;
+        L.resume = { px + 80, py + 110, pw - 160, 66 };
+        L.pauseGfx = { px + 80, py + 190, pw - 160, 66 };
+        L.toMenuBtn = { px + 80, py + 270, pw - 160, 66 };
+        float fph = 150 + 46.0f * karts.size(), fpy = H / 2 - fph / 2;
+        L.again = { W / 2 - 250, fpy + fph + 14, 230, 70 };
+        L.finMenu = { W / 2 + 20, fpy + fph + 14, 230, 70 };
+        return L;
+    }
+
+    void TouchButton(Rectangle r, const char* label, float size, Color fill, bool pressed) {
+        Color f = pressed ? ColorScale(fill, 1.25f) : fill;
+        DrawRectangleRounded(r, 0.35f, 10, f);
+        DrawRectangleRoundedLinesEx(r, 0.35f, 10, 3, Color{ 255, 255, 255, (unsigned char)(pressed ? 230 : 120) });
+        Vector2 m = MeasureTextEx(font, label, size, 1);
+        Text(label, r.x + r.width / 2, r.y + (r.height - m.y) / 2, size, WHITE, 1, false);
+    }
+    void RoundButton(Vector2 c, float r, const char* label, float size, Color col, bool pressed) {
+        DrawCircleV(c, r, Color{ 10, 14, 30, (unsigned char)(pressed ? 170 : 110) });
+        DrawRing(c, r - 6, r, 0, 360, 48, Color{ col.r, col.g, col.b, (unsigned char)(pressed ? 255 : 170) });
+        if (pressed) DrawCircleV(c, r - 10, Color{ col.r, col.g, col.b, 90 });
+        Vector2 m = MeasureTextEx(font, label, size, 1);
+        Text(label, c.x, c.y - m.y / 2, size, Color{ 255, 255, 255, (unsigned char)(pressed ? 255 : 220) }, 1, false);
+    }
+
+    void DrawTouchRace() {
+        TouchLayout L = Layout();
+        // руль
+        if (gTouch.steerId >= 0) {
+            Vector2 o = gTouch.steerOrigin;
+            float dx = Clamp(gTouch.steerPos.x - o.x, -L.stickR, L.stickR);
+            DrawCircleV(o, L.stickR, Color{ 10, 14, 30, 90 });
+            DrawRing(o, L.stickR - 5, L.stickR, 0, 360, 48, Color{ 255, 255, 255, 120 });
+            DrawCircleV({ o.x + dx, o.y }, 44, Color{ 255, 255, 255, 170 });
+            DrawCircleV({ o.x + dx, o.y }, 36, Color{ 90, 210, 255, 200 });
+        } else {
+            Vector2 o = L.stickIdle;
+            DrawCircleV(o, L.stickR, Color{ 10, 14, 30, 60 });
+            DrawRing(o, L.stickR - 4, L.stickR, 0, 360, 48, Color{ 255, 255, 255, 70 });
+            Text("←", o.x - 58, o.y - 22, 40, Color{ 255, 255, 255, 150 }, 1, false);
+            Text("→", o.x + 58, o.y - 22, 40, Color{ 255, 255, 255, 150 }, 1, false);
+            Text("руль", o.x, o.y + L.stickR + 6, 20, Color{ 255, 255, 255, 140 }, 1, false);
+        }
+        int sid = gTouch.steerId;
+        if (!autoGas) RoundButton(L.gas, L.gasR, "ГАЗ", 30, Color{ 110, 230, 110, 255 }, gTouch.Held(L.gas, L.gasR * 1.2f, sid));
+        RoundButton(L.drift, L.driftR, "ДРИФТ", 28, Color{ 255, 170, 40, 255 }, gTouch.Held(L.drift, L.driftR * 1.2f, sid));
+        RoundButton(L.brake, L.brakeR, "ТОРМОЗ", 18, Color{ 255, 95, 95, 255 }, gTouch.Held(L.brake, L.brakeR * 1.2f, sid));
+        // пауза и «на трассу»
+        DrawRectangleRounded(L.pause, 0.3f, 8, Color{ 10, 14, 30, 130 });
+        DrawRectangle((int)(L.pause.x + 27), (int)(L.pause.y + 22), 9, 36, WHITE);
+        DrawRectangle((int)(L.pause.x + 44), (int)(L.pause.y + 22), 9, 36, WHITE);
+        if (state == RACE) {
+            DrawRectangleRounded(L.reset, 0.3f, 8, Color{ 10, 14, 30, 130 });
+            Text("↺", L.reset.x + 40, L.reset.y + 10, 52, WHITE, 1, false);
+        }
     }
 
     void Text(const char* t, float x, float y, float size, Color c, int align = 0, bool shadow = true) {
@@ -297,7 +505,7 @@ struct Game {
 
     void DrawToast() {
         if (gPad.toastTime <= 0 || gPad.toast.empty()) return;
-        float W = (float)R.w;
+        float W = uiW;
         float a = Clamp(gPad.toastTime / 0.4f, 0, 1);
         Vector2 m = MeasureTextEx(font, gPad.toast.c_str(), 26, 1);
         float w = m.x + 48, x = W / 2 - w / 2, y = 200;
@@ -306,8 +514,19 @@ struct Game {
     }
 
     void DrawPause() {
-        float W = (float)R.w, H = (float)R.h;
-        DrawRectangle(0, 0, (int)W, (int)H, Color{ 5, 8, 20, 150 });
+        float W = uiW, H = uiH;
+        DrawRectangle(0, 0, (int)W + 1, (int)H + 1, Color{ 5, 8, 20, 150 });
+        std::string gfx = "графика: " + GfxText();
+        if (TouchMode()) {
+            TouchLayout L = Layout();
+            float pw = 560, ph = 380, px = W / 2 - pw / 2, py = H / 2 - ph / 2;
+            Panel(px, py, pw, ph, 0.75f);
+            Text("ПАУЗА", W / 2, py + 22, 64, Color{ 255, 214, 60, 255 }, 1);
+            TouchButton(L.resume, "Продолжить", 30, Color{ 40, 140, 70, 235 }, gTouch.HeldRect(L.resume));
+            TouchButton(L.pauseGfx, ("Графика: " + GfxText()).c_str(), 26, Color{ 40, 80, 150, 235 }, gTouch.HeldRect(L.pauseGfx));
+            TouchButton(L.toMenuBtn, "Выйти в меню", 28, Color{ 150, 50, 50, 235 }, gTouch.HeldRect(L.toMenuBtn));
+            return;
+        }
         float pw = 560, ph = 300, px = W / 2 - pw / 2, py = H / 2 - ph / 2;
         Panel(px, py, pw, ph, 0.75f);
         Text("ПАУЗА", W / 2, py + 22, 64, Color{ 255, 214, 60, 255 }, 1);
@@ -315,11 +534,11 @@ struct Game {
         if (PadHints()) {
             HintLine("{A} или {START}   продолжить", W / 2, py + 120, 28, tc, 1);
             HintLine("{B}   выйти в меню", W / 2, py + 168, 28, tc, 1);
-            HintLine(R.high ? "{BACK}   графика: высокая" : "{BACK}   графика: простая", W / 2, py + 216, 28, tc, 1);
+            HintLine(("{BACK}   " + gfx).c_str(), W / 2, py + 216, 28, tc, 1);
         } else {
             Text("P или ENTER   продолжить", W / 2, py + 120, 28, tc, 1, false);
             Text("ESC   выйти в меню", W / 2, py + 168, 28, tc, 1, false);
-            Text(R.high ? "F1   графика: высокая" : "F1   графика: простая", W / 2, py + 216, 28, tc, 1, false);
+            Text(("F1   " + gfx).c_str(), W / 2, py + 216, 28, tc, 1, false);
         }
     }
 
@@ -347,12 +566,14 @@ struct Game {
     }
 
     void DrawHUD() {
-        float W = (float)R.w, H = (float)R.h;
+        float W = uiW, H = uiH;
         Kart& p = Player();
+        bool touch = TouchMode();
+        std::string gfx = "графика: " + GfxText();
         if (heroNames) {
             Camera3D c = camOverride ? camShot : cam;
             for (const Kart& k : karts) {
-                Vector2 s = GetWorldToScreenEx(k.Local({ 0, 2.75f, 0 }), c, R.w, R.h);
+                Vector2 s = GetWorldToScreenEx(k.Local({ 0, 2.75f, 0 }), c, (int)W, (int)H);
                 Text(kCharacters[k.ch].name, s.x, s.y - 30, 34, kCharacters[k.ch].kart, 1);
             }
             Text("ТУРБО КАРТ", W / 2, 24, 64, Color{ 255, 214, 60, 255 }, 1);
@@ -381,7 +602,19 @@ struct Game {
                 DrawCircle((int)cx, (int)cy, i == playerChar ? 10.0f : 7.0f, kCharacters[i].kart);
             }
             Color tc = { 220, 225, 240, 255 };
-            if (PadHints()) {
+            if (touch) {
+                TouchLayout L = Layout();
+                // стрелки выбора гонщика по бокам от карта
+                TouchButton(L.prevChar, "←", 64, Color{ 10, 14, 30, 150 }, gTouch.HeldRect(L.prevChar));
+                TouchButton(L.nextChar, "→", 64, Color{ 10, 14, 30, 150 }, gTouch.HeldRect(L.nextChar));
+                float rx = W - 470, ry = H - 290;
+                Panel(rx, ry, 430, 250, 0.45f);
+                Text("Настройки", rx + 22, ry + 16, 28, WHITE, 0, false);
+                TouchButton(L.gfxBtn, ("Графика: " + GfxText()).c_str(), 26, Color{ 40, 80, 150, 235 }, gTouch.HeldRect(L.gfxBtn));
+                TouchButton(L.gasBtn, autoGas ? "Автогаз: включён" : "Автогаз: выключен", 26, Color{ 40, 110, 90, 235 }, gTouch.HeldRect(L.gasBtn));
+                Color sc = Color{ 230, 60, 60, (unsigned char)(215 + 40 * pulse) };
+                TouchButton(L.start, "СТАРТ", 50, sc, gTouch.HeldRect(L.start));
+            } else if (PadHints()) {
                 float rx = W - 500, ry = H - 290;
                 Panel(rx, ry, 470, 250, 0.45f);
                 HintLine("{LS} / {DPAD}   выбор гонщика", rx + 22, ry + 16, 24, WHITE);
@@ -389,7 +622,7 @@ struct Game {
                 HintLine("{LT} или {X}   тормоз, назад", rx + 22, ry + 88, 22, tc);
                 HintLine("{LS}   руль", rx + 22, ry + 122, 22, tc);
                 HintLine("{RB} или {LB}   дрифт (держать)", rx + 22, ry + 156, 22, tc);
-                HintLine(R.high ? "{BACK}   графика: высокая" : "{BACK}   графика: простая", rx + 22, ry + 190, 22, Color{ 160, 230, 255, 255 });
+                HintLine(("{BACK}   " + gfx).c_str(), rx + 22, ry + 190, 22, Color{ 160, 230, 255, 255 });
                 HintLine("{A} — СТАРТ", W / 2, H - 70, 40, Color{ 255, 255, 255, (unsigned char)(150 + 105 * pulse) }, 1);
             } else {
                 float rx = W - 470, ry = H - 250;
@@ -398,7 +631,7 @@ struct Game {
                 Text("W / ↑   газ,   S / ↓   тормоз", rx + 22, ry + 54, 22, tc, 0, false);
                 Text("A D / ← →   руль", rx + 22, ry + 86, 22, tc, 0, false);
                 Text("ПРОБЕЛ   дрифт (держать)", rx + 22, ry + 118, 22, tc, 0, false);
-                Text(R.high ? "F1   графика: высокая" : "F1   графика: простая", rx + 22, ry + 150, 22, Color{ 160, 230, 255, 255 }, 0, false);
+                Text(("F1   " + gfx).c_str(), rx + 22, ry + 150, 22, Color{ 160, 230, 255, 255 }, 0, false);
                 Text("ENTER — СТАРТ", W / 2, H - 70, 40, Color{ 255, 255, 255, (unsigned char)(150 + 105 * pulse) }, 1);
             }
             DrawToast();
@@ -416,17 +649,18 @@ struct Game {
         Color pc = p.place == 1 ? Color{ 255, 210, 50, 255 } : WHITE;
         Text(TextFormat("%d", p.place), W - 170, 46, 70, pc);
         Text(TextFormat("/%d", (int)karts.size()), W - 112, 76, 30, Color{ 200, 210, 235, 255 });
-        // спидометр
+        // спидометр (в сенсорном режиме — маленький, сверху по центру: внизу справа кнопки)
         {
-            Vector2 c = { W - 110, H - 110 };
+            float k = touch ? 0.7f : 1.0f;
+            Vector2 c = touch ? Vector2{ W / 2, 82 } : Vector2{ W - 110, H - 110 };
             float kmh = fabsf(p.speed) * 3.6f;
             float frac = Clamp(kmh / 150.0f, 0, 1);
-            DrawCircleV(c, 92, Color{ 10, 14, 30, 120 });
-            DrawRing(c, 74, 86, 135, 405, 48, Color{ 255, 255, 255, 50 });
+            DrawCircleV(c, 92 * k, Color{ 10, 14, 30, 120 });
+            DrawRing(c, 74 * k, 86 * k, 135, 405, 48, Color{ 255, 255, 255, 50 });
             Color gc = p.boostTime > 0 ? Color{ 255, 140, 40, 255 } : Color{ 90, 210, 255, 255 };
-            DrawRing(c, 74, 86, 135, 135 + 270 * frac, 48, gc);
-            Text(TextFormat("%d", (int)kmh), c.x, c.y - 34, 48, WHITE, 1);
-            Text("км/ч", c.x, c.y + 18, 20, Color{ 200, 210, 235, 255 }, 1, false);
+            DrawRing(c, 74 * k, 86 * k, 135, 135 + 270 * frac, 48, gc);
+            Text(TextFormat("%d", (int)kmh), c.x, c.y - 34 * k, 48 * k, WHITE, 1);
+            Text("км/ч", c.x, c.y + 18 * k, 20 * k, Color{ 200, 210, 235, 255 }, 1, false);
         }
         // дрифт / турбо
         if (p.drifting) {
@@ -442,7 +676,8 @@ struct Game {
             unsigned char a = (unsigned char)(180 + 75 * sinf(time * 20));
             Text("ТУРБО!", W / 2, H - 100, 52, Color{ 255, 170, 40, a }, 1);
         }
-        DrawMinimap(24, H - 244, 220);
+        if (touch) DrawMinimap(24, 142, 190);
+        else DrawMinimap(24, H - 244, 220);
         // обратный отсчёт
         if (state == COUNTDOWN) {
             int n = 3 - (int)stateTime;
@@ -452,8 +687,9 @@ struct Game {
         } else if (state == RACE && stateTime < 1.0f) {
             Text("СТАРТ!", W / 2, H / 2 - 90, 130, Color{ 120, 255, 120, (unsigned char)(255 * (1 - stateTime)) }, 1);
         } else if (state == RACE && p.lap == laps && p.progress - (laps - 1) * world.track.length < 40) {
-            Text("ПОСЛЕДНИЙ КРУГ!", W / 2, 150, 48, Color{ 255, 120, 80, 255 }, 1);
+            Text("ПОСЛЕДНИЙ КРУГ!", W / 2, touch ? 176 : 150, 48, Color{ 255, 120, 80, 255 }, 1);
         }
+        if (touch && !paused && !(state == FINISHED && stateTime >= 2.5f)) DrawTouchRace();
         DrawToast();
         if (paused) { DrawPause(); return; }
         if (state == FINISHED) {
@@ -473,7 +709,11 @@ struct Game {
                 Text(kCharacters[k.ch].name, px + 124, yy, 32, c);
                 Text(k.finished ? FmtTime(k.finishTime).c_str() : "—", px + pw - 40, yy, 32, c, 2);
             }
-            if (PadHints()) HintLine("{A} — ещё раз     {B} — меню", W / 2, py + ph - 48, 24, Color{ 200, 210, 235, 255 }, 1);
+            if (touch) {
+                TouchLayout L = Layout();
+                TouchButton(L.again, "Ещё раз", 30, Color{ 40, 140, 70, 235 }, gTouch.HeldRect(L.again));
+                TouchButton(L.finMenu, "Меню", 30, Color{ 40, 80, 150, 235 }, gTouch.HeldRect(L.finMenu));
+            } else if (PadHints()) HintLine("{A} — ещё раз     {B} — меню", W / 2, py + ph - 48, 24, Color{ 200, 210, 235, 255 }, 1);
             else Text("ENTER — ещё раз     ESC — меню", W / 2, py + ph - 46, 24, Color{ 200, 210, 235, 255 }, 1, false);
         }
     }
@@ -539,9 +779,22 @@ static void RunShots(Game& g, const char* dir) {
         Kart& p = g.Player();
         if (stage == 0 && g.raceTime > 16 && !p.drifting && p.boostTime <= 0 && fabsf(p.lateral) < 6) {
             g.SaveShot(dir, "03_race.png");
-            g.R.SetQuality(false);
+            // тот же кадр на средней и низкой графике
+            g.R.Configure(GFX_MEDIUM, 1.0f);
+            g.SaveShot(dir, "00_medium_graphics_same_frame.png");
+            g.R.Configure(GFX_LOW, 1.0f);
             g.SaveShot(dir, "00_simple_graphics_same_frame.png");
-            g.R.SetQuality(true);
+            g.ApplyGfx();
+            if (gTouch.enabled) {
+                // сенсорное управление: левый палец ведёт руль вправо, правый держит «дрифт»
+                Game::TouchLayout L = g.Layout();
+                gTouch.steerId = 7;
+                gTouch.steerOrigin = L.stickIdle;
+                gTouch.steerPos = { L.stickIdle.x + 60, L.stickIdle.y };
+                gTouch.pts = { { 7, gTouch.steerPos, L.stickIdle, false }, { 8, L.drift, L.drift, false } };
+                g.SaveShot(dir, "14_touch_race.png");
+                gTouch.pts.clear(); gTouch.steerId = -1;
+            }
             stage = 1;
         } else if (stage == 1 && g.raceTime > 24 && p.drifting && p.driftLevel >= 2) {
             g.SaveShot(dir, "04_drift.png"); stage = 2;
@@ -569,6 +822,16 @@ static void RunShots(Game& g, const char* dir) {
             g.camOverride = false;
             stage = 5;
         }
+    }
+    if (gTouch.enabled) {
+        g.paused = true;
+        g.SaveShot(dir, "15_touch_pause.png");
+        g.paused = false;
+        g.SetupRace();
+        g.state = MENU; g.stateTime = 0;
+        for (int i = 0; i < 150; i++) g.Step(dt);
+        g.SaveShot(dir, "16_touch_menu.png");
+        return;
     }
     // подсказки для геймпада: пауза и меню (Xbox и PlayStation)
     g.forcePadHints = true;
@@ -622,19 +885,33 @@ static void RunShots(Game& g, const char* dir) {
 
 int main(int argc, char** argv) {
     const char* shots = nullptr;
-    bool low = false;
+    bool low = false, touchFlag = false;
+    int winW = 1280, winH = 720;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--shots") && i + 1 < argc) shots = argv[++i];
         if (!strcmp(argv[i], "--low")) low = true;
+        if (!strcmp(argv[i], "--touch")) touchFlag = true;      // сенсорное управление на компьютере (мышью)
+        if (!strcmp(argv[i], "--size") && i + 2 < argc) { winW = atoi(argv[i + 1]); winH = atoi(argv[i + 2]); i += 2; }
     }
+#if defined(PLATFORM_ANDROID)
+    // телефон: весь экран в родном разрешении
+    InitWindow(0, 0, "Турбо Карт");
+    SetTargetFPS(60);
+    gTouch.enabled = true;
+    gPad.last = DEVICE_TOUCH;
+#else
     SetConfigFlags(FLAG_VSYNC_HINT | FLAG_WINDOW_RESIZABLE);
     if (shots) SetTraceLogLevel(LOG_WARNING);
-    InitWindow(1280, 720, "Турбо Карт");
-    SetExitKey(KEY_NULL);
+    InitWindow(winW, winH, "Турбо Карт");
     SetTargetFPS(shots ? 0 : 144);
+    gTouch.enabled = touchFlag;
+    if (touchFlag) gPad.last = DEVICE_TOUCH;
+#endif
+    SetExitKey(KEY_NULL);
 
     Game g;
-    g.Init(!low);
+    g.Init(low ? GFXM_LOW : (kPhone ? GFXM_AUTO : GFXM_HIGH));
+    gTouch.uiScale = g.uiScale * ((float)GetScreenHeight() / g.R.h);
     if (shots) {
         RunShots(g, shots);
         g.Unload();
@@ -654,9 +931,26 @@ int main(int argc, char** argv) {
     };
     auto startRace = [&] { g.SetupRace(); g.state = COUNTDOWN; g.stateTime = 0; g.raceTime = 0; };
     auto toMenu = [&] { g.SetupRace(); g.state = MENU; g.stateTime = 0; };
+    auto nextChar = [&](int d) { g.playerChar = (g.playerChar + SPECIES_COUNT + d) % SPECIES_COUNT; g.SetupRace(); };
     while (!WindowShouldClose() && !quit) {
-        gPad.Update(GetFrameTime());
-        if (IsKeyPressed(KEY_F1) || gPad.Pressed(PB_BACK)) g.R.SetQuality(!g.R.high);
+        float ft = GetFrameTime();
+        gPad.Update(ft);
+        // сенсорный экран: координаты пересчитываются с учётом полос по краям окна
+        {
+            float sw = (float)GetScreenWidth(), sh = (float)GetScreenHeight();
+            float sc = fminf(sw / g.R.w, sh / g.R.h);
+            gTouch.uiScale = g.uiScale * sc;
+            gTouch.offX = (sw - g.R.w * sc) / 2;
+            gTouch.offY = (sh - g.R.h * sc) / 2;
+            bool racing = (g.state == RACE || g.state == COUNTDOWN) && !g.paused;
+            gTouch.Update(g.uiW * 0.42f, racing);
+            if (gTouch.enabled && gTouch.any) gPad.last = DEVICE_TOUCH;
+        }
+        bool touch = g.TouchMode();
+        Game::TouchLayout L = g.Layout();
+        bool back = IsKeyPressed(KEY_BACK);   // кнопка «назад» на телефоне
+
+        if (IsKeyPressed(KEY_F1) || gPad.Pressed(PB_BACK)) g.CycleGfx();
         if (IsKeyPressed(KEY_F11)) ToggleBorderlessWindowed();
         if (IsKeyPressed(KEY_F12)) {
             Image img = LoadImageFromTexture(g.R.outRT.texture);
@@ -666,33 +960,58 @@ int main(int argc, char** argv) {
         }
         switch (g.state) {
         case MENU:
-            if (IsKeyPressed(KEY_RIGHT) || IsKeyPressed(KEY_D) || gPad.menuStep > 0) { g.playerChar = (g.playerChar + 1) % SPECIES_COUNT; g.SetupRace(); }
-            if (IsKeyPressed(KEY_LEFT) || IsKeyPressed(KEY_A) || gPad.menuStep < 0) { g.playerChar = (g.playerChar + SPECIES_COUNT - 1) % SPECIES_COUNT; g.SetupRace(); }
+            if (IsKeyPressed(KEY_RIGHT) || IsKeyPressed(KEY_D) || gPad.menuStep > 0) nextChar(1);
+            if (IsKeyPressed(KEY_LEFT) || IsKeyPressed(KEY_A) || gPad.menuStep < 0) nextChar(-1);
             if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_KP_ENTER) || gPad.Pressed(PB_A) || gPad.Pressed(PB_START)) startRace();
-            if (IsKeyPressed(KEY_ESCAPE)) quit = true;
+            if (IsKeyPressed(KEY_ESCAPE) || back) quit = true;
+            if (touch) {
+                if (gTouch.TappedRect(L.prevChar)) nextChar(-1);
+                if (gTouch.TappedRect(L.nextChar)) nextChar(1);
+                if (gTouch.TappedRect(L.gfxBtn)) g.CycleGfx();
+                if (gTouch.TappedRect(L.gasBtn)) { g.autoGas = !g.autoGas; g.SaveSettings(); }
+                for (int i = 0; i < SPECIES_COUNT; i++)
+                    if (gTouch.TappedCircle({ 80.0f + i * 40, g.uiH - 312 }, 20)) { g.playerChar = i; g.SetupRace(); }
+                if (gTouch.TappedRect(L.start)) startRace();
+            }
             break;
         case FINISHED:
             if (IsKeyPressed(KEY_ENTER) || gPad.Pressed(PB_A) || gPad.Pressed(PB_START)) startRace();
-            if (IsKeyPressed(KEY_ESCAPE) || gPad.Pressed(PB_B)) toMenu();
+            if (IsKeyPressed(KEY_ESCAPE) || gPad.Pressed(PB_B) || back) toMenu();
+            if (touch && g.stateTime >= 2.5f) {
+                if (gTouch.TappedRect(L.again)) startRace();
+                else if (gTouch.TappedRect(L.finMenu)) toMenu();
+            }
             break;
         default:  // обратный отсчёт и гонка
             if (IsKeyPressed(KEY_ESCAPE)) { toMenu(); break; }
             if (g.paused) {
-                if (IsKeyPressed(KEY_P) || IsKeyPressed(KEY_ENTER) || gPad.Pressed(PB_START) || gPad.Pressed(PB_A)) g.paused = false;
+                if (IsKeyPressed(KEY_P) || IsKeyPressed(KEY_ENTER) || gPad.Pressed(PB_START) || gPad.Pressed(PB_A) || back) g.paused = false;
                 else if (gPad.Pressed(PB_B)) toMenu();
+                else if (touch) {
+                    if (gTouch.TappedRect(L.resume)) g.paused = false;
+                    else if (gTouch.TappedRect(L.pauseGfx)) g.CycleGfx();
+                    else if (gTouch.TappedRect(L.toMenuBtn)) toMenu();
+                }
                 break;
             }
-            // пауза: кнопкой, клавишей P или сама, если отключился геймпад, на котором играли
-            if (IsKeyPressed(KEY_P) || gPad.Pressed(PB_START) || gPad.lostActive) { g.paused = true; break; }
-            if ((IsKeyPressed(KEY_R) || gPad.Pressed(PB_Y)) && g.state == RACE) resetToTrack();
+            // пауза: кнопкой, клавишей P, «назад» на телефоне или сама, если отключился геймпад, на котором играли
+            if (IsKeyPressed(KEY_P) || gPad.Pressed(PB_START) || gPad.lostActive || back) { g.paused = true; break; }
+            if (touch && gTouch.TappedRect(L.pause)) { g.paused = true; break; }
+            if ((IsKeyPressed(KEY_R) || gPad.Pressed(PB_Y) || (touch && gTouch.TappedRect(L.reset))) && g.state == RACE) resetToTrack();
             break;
         }
-        acc += fminf(GetFrameTime(), 0.1f);
+#if defined(PLATFORM_ANDROID)
+        // приложение свернули — ставим гонку на паузу
+        if (!IsWindowFocused() && (g.state == RACE || g.state == COUNTDOWN)) g.paused = true;
+#endif
+        acc += fminf(ft, 0.1f);
         if (g.paused) acc = 0;
         while (acc >= dt) { g.Step(dt); acc -= dt; }
         g.RenderScene();
         g.R.Present();
+        g.AutoGfx(ft);
     }
+    g.SaveSettings();
     g.Unload();
     CloseWindow();
     return 0;

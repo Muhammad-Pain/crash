@@ -4,7 +4,7 @@
 #include <string>
 
 enum PadStyle { PAD_STYLE_XBOX = 0, PAD_STYLE_PS };
-enum InputDevice { DEVICE_KEYBOARD = 0, DEVICE_GAMEPAD };
+enum InputDevice { DEVICE_KEYBOARD = 0, DEVICE_GAMEPAD, DEVICE_TOUCH };
 
 // Кнопки по смыслу. Названия как у Xbox, на PlayStation это крест / круг / квадрат / треугольник.
 enum PadBtn {

@@ -8,21 +8,29 @@ struct DrawItem {
     Matrix xf;
     Color col;
     Texture2D tex;
-    float spec;      // сила блика
+    float spec;      // сила блика (и гладкость поверхности)
     float emissive;  // самосвечение
     float rim;       // подсветка контура
     bool shadow;     // отбрасывает тень
 };
 
+// Уровни графики
+enum GfxQuality { GFX_LOW = 0, GFX_MEDIUM = 1, GFX_HIGH = 2 };
+
 struct Renderer {
-    int w = 1280, h = 720;
-    bool high = true;          // высокое качество (тени, свечение, туман, сглаживание)
-    int shadowRes = 2048;
+    int w = 1280, h = 720;     // выходная картинка (разрешение экрана, в ней же рисуется интерфейс)
+    int rw = 1280, rh = 720;   // разрешение 3D-сцены (может быть меньше экрана)
+    int quality = GFX_HIGH;
+    float scale = 1.0f;        // доля разрешения экрана для 3D-сцены
+    bool high = true;          // quality > LOW
+    bool hdr = true;           // сцена в текстуре с плавающей точкой
+    float hdrScale = 1.0f;     // запасной режим без HDR-текстур: яркость сжимается
+    int shadowRes = 0;
     float shadowSize = 150.0f; // размер области теней, м
 
-    Shader lit{}, depth{}, sky{}, water{}, particle{}, bright{}, blur{}, composite{}, fxaa{};
+    Shader lit{}, depth{}, sky{}, water{}, particle{}, bright{}, blur{}, shafts{}, ssao{}, composite{}, fxaa{};
     Material litMat{}, depthMat{}, skyMat{}, waterMat{};
-    RenderTexture2D shadowRT{}, sceneRT{}, bloom[4]{}, ldrRT{}, outRT{};
+    RenderTexture2D shadowRT{}, sceneRT{}, bloom[4]{}, aoRT[2]{}, ldrRT{}, outRT{};
     Mesh skyMesh{}, waterMesh{};
     Texture2D white{};
 
@@ -31,20 +39,21 @@ struct Renderer {
     Matrix lightVP{};
     float waterLevel = -6.0f;
 
-    // кэш uniform-переменных
     int litSpec = -1, litEmissive = -1, litRim = -1;
 
-    void Init(int width, int height, float waterY);
+    void Init(int outWidth, int outHeight, float waterY);
     void Unload();
-    void SetQuality(bool hi);
+    // уровень графики и доля разрешения; текстуры пересоздаются, только если что-то изменилось
+    void Configure(int q, float renderScale);
+    void SetQuality(bool hi) { Configure(hi ? GFX_HIGH : GFX_LOW, hi ? 1.0f : scale); }
 
-    // полный кадр в outRT (без HUD)
     void RenderFrame(const std::vector<DrawItem>& items, Camera3D cam, Vector3 shadowFocus, float time,
                      float boost, const std::function<void()>& drawParticles);
-
-    // вывести outRT на экран
     void Present();
 private:
+    bool targetsReady = false;
+    void CreateSceneTargets();
+    void FreeSceneTargets();
     void ShadowPass(const std::vector<DrawItem>& items, Vector3 focus);
     void SetSceneUniforms(Camera3D cam, float time);
 };

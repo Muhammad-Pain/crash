@@ -77,7 +77,7 @@ void PadInput::Update(float dt) {
     // клавиатура снова главная, как только нажали клавишу
     bool key = false;
     while (GetKeyPressed() != 0) key = true;
-    if (key) last = DEVICE_KEYBOARD;
+    if (key && last != DEVICE_TOUCH) last = DEVICE_KEYBOARD;
 
     // навигация в меню: крестовина или стик, с автоповтором при удержании
     menuStep = 0;
@@ -116,14 +116,15 @@ float PadInput::Steer() const {
 float PadInput::Gas() const {
     if (active < 0) return 0.0f;
     float g = Trigger(active, 1);
-    if (Down(PB_A)) g = 1.0f;
+    // на телефоне курок часто приходит ещё и как обычная кнопка R2
+    if (Down(PB_A) || Down(GAMEPAD_BUTTON_RIGHT_TRIGGER_2)) g = 1.0f;
     return g;
 }
 
 float PadInput::Brake() const {
     if (active < 0) return 0.0f;
     float b = Trigger(active, 0);
-    if (Down(PB_X)) b = 1.0f;
+    if (Down(PB_X) || Down(GAMEPAD_BUTTON_LEFT_TRIGGER_2)) b = 1.0f;
     return b;
 }
 
