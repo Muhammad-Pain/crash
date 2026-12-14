@@ -14,13 +14,13 @@ set(BUILD_GAMES OFF CACHE BOOL "" FORCE)
 set(CUSTOMIZE_BUILD OFF CACHE BOOL "" FORCE)
 
 # raylib 5.5 скачивается автоматически (или берётся из FETCHCONTENT_SOURCE_DIR_RAYLIB).
-# Небольшая правка: на Android при OpenGL ES 3 просим у EGL контекст версии 3 (raylib 5.5 просит 2).
+# Небольшие правки для Android (OpenGL ES 3): контекст EGL версии 3 и glDrawBuffers, см. cmake/patch_raylib.cmake.
 include(FetchContent)
 FetchContent_Declare(raylib
   GIT_REPOSITORY https://github.com/raysan5/raylib.git
   GIT_TAG 5.5
   GIT_SHALLOW TRUE
-  PATCH_COMMAND ${CMAKE_COMMAND} -P ${CMAKE_SOURCE_DIR}/cmake/patch_raylib.cmake)
+  PATCH_COMMAND ${CMAKE_COMMAND} -DTK_ANDROID=${ANDROID} -P ${CMAKE_SOURCE_DIR}/cmake/patch_raylib.cmake)
 FetchContent_MakeAvailable(raylib)
 
 file(GLOB SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/*.cpp)

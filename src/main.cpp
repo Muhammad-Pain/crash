@@ -894,6 +894,7 @@ int main(int argc, char** argv) {
         if (!strcmp(argv[i], "--size") && i + 2 < argc) { winW = atoi(argv[i + 1]); winH = atoi(argv[i + 2]); i += 2; }
     }
 #if defined(PLATFORM_ANDROID)
+    (void)touchFlag; (void)winW; (void)winH;
     // телефон: весь экран в родном разрешении
     InitWindow(0, 0, "Турбо Карт");
     SetTargetFPS(60);

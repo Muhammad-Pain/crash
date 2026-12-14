@@ -346,7 +346,8 @@ void Renderer::RenderFrame(const std::vector<DrawItem>& items, Camera3D cam, Vec
     // затенение SSAO (только высокая графика)
     float aoStrength = 0.0f;
     if (quality == GFX_HIGH && sceneRT.depth.id) {
-        Texture2D dt = { sceneRT.depth.id, rw, rh, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
+        Texture2D dt = sceneRT.depth;
+        dt.width = rw; dt.height = rh;
         float nz = (float)rlGetCullDistanceNear(), fz = (float)rlGetCullDistanceFar();
         float th = tanf(cam.fovy * DEG2RAD * 0.5f), asp = (float)rw / rh;
         Vector2 dtx = { 1.0f / rw, 1.0f / rh };
