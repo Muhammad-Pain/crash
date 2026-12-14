@@ -10,9 +10,10 @@ VCODE="${1:-1}"
 VNAME="${2:-1.0.$VCODE}"
 ABIS="${ABIS:-arm64-v8a armeabi-v7a x86_64}"
 MIN_API=24
-BT="$SDK/build-tools/$(ls "$SDK/build-tools" | sort -V | tail -1)"
-PLAT="$(ls -d "$SDK"/platforms/android-* | sort -V | tail -1)"
-TARGET_API="$(basename "$PLAT" | sed 's/android-//')"
+# только выпущенные версии: предварительная платформа (beta) делает APK неустанавливаемым на обычных телефонах
+BT="$SDK/build-tools/$(ls "$SDK/build-tools" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"
+TARGET_API="$(ls "$SDK/platforms" | grep -E '^android-[0-9]+$' | sed 's/android-//' | awk '$1 <= 35' | sort -n | tail -1)"
+PLAT="$SDK/platforms/android-$TARGET_API"
 OUT="$ROOT/build-android"
 echo "SDK build-tools: $BT"; echo "Платформа: $PLAT"; echo "NDK: $NDK"
 
