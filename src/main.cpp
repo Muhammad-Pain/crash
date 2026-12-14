@@ -62,7 +62,7 @@ struct Game {
     // автонастройка графики
     int autoLevel = 3;
     float autoT = 0, autoGood = 0, autoUpBlock = 0, autoSinceUp = 1e9f;
-    int autoN = 0, autoSkip = 0;
+    int autoN = 0, autoSkip = 120;   // первые кадры после загрузки не считаем: там прогрев шейдеров
 
     Kart& Player() { return karts[0]; }
 
